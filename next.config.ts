@@ -3,6 +3,16 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   // Next 16.3 rewrites AGENTS.md on every start; the project keeps its own.
   agentRules: false,
+  // Supabase project this deployment talks to. Both values are public (they
+  // ship to the browser anyway) and are inlined at build time, so they win
+  // over any stale NEXT_PUBLIC_* build variable left in the Cloudflare
+  // dashboard. SUPABASE_SERVICE_ROLE_KEY stays a Cloudflare secret and must
+  // come from this same project.
+  env: {
+    NEXT_PUBLIC_SUPABASE_URL: "https://tzuxqxmywylhobhxrwug.supabase.co",
+    NEXT_PUBLIC_SUPABASE_ANON_KEY:
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InR6dXhxeG15d3lsaG9iaHhyd3VnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTUwNjY5NDksImV4cCI6MjExMDY0Mjk0OX0.ogl-Z4BFNJeINfLX1rxVvnlPN4jJt27rDuTY1Akw5a0",
+  },
   turbopack: {
     root: __dirname,
   },
