@@ -3,14 +3,20 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "predev": "node scripts/copy-ocr-assets.mjs",
     "dev": "next dev",
+    "prebuild": "node scripts/copy-ocr-assets.mjs",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "ocr:assets": "node scripts/copy-ocr-assets.mjs",
+    "test:idscan": "node scripts/idscan-selftest.mjs"
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.0",
     "@supabase/supabase-js": "^2.110.2",
+    "@tesseract.js-data/eng": "^1.0.0",
+    "@tesseract.js-data/tgk": "^1.0.0",
     "@types/nodemailer": "^8.0.1",
     "exceljs": "^4.4.0",
     "html-to-image": "^1.11.13",

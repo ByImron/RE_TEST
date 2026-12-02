@@ -3,21 +3,32 @@
 import { useEffect, useRef, useState } from "react";
 import { useLocale } from "@/lib/i18n/LocaleProvider";
 import { Modal } from "@/components/Modal";
-import { extractFields, type ExtractedFields } from "@/lib/passportOcr";
+import type { ExtractedFields } from "@/lib/passportOcr";
+import { scanDocument, type ScanResult } from "@/lib/idScan/scan";
+import type { Confidence, FieldKey } from "@/lib/idScan/merge";
 
 type Side = "front" | "back";
 type SideState = { file: File; url: string } | null;
+
+// What the person reviews, top to bottom. Order follows the client form.
+const REVIEW_FIELDS: FieldKey[] = ["name", "passport", "birth_date", "passport_issued_by", "address"];
 
 // Scans a photographed ID (front, and optionally the back) and hands back a
 // best-guess at the client fields it might fill. Runs entirely in the
 // browser (tesseract.js, loaded on demand so it never costs anyone who
 // never clicks this a single byte) -- the photo itself is never uploaded
-// anywhere. The recognised TEXT is always shown next to the guesses,
-// because the guesses are exactly that: there's no confirmed layout for
-// the back of the card yet (address, reportedly a taxpayer number), so
-// this is label-keyword matching against whichever side was scanned, not a
-// real template. See lib/passportOcr.ts for the reasoning and where to
-// tighten it once a real back-of-card sample is known.
+// anywhere. See lib/idScan/scan.ts for the pipeline: the photo is cleaned
+// up first, the machine readable zone (MRZ) is read when there is one and
+// checked against its own check digits, and the labelled text on the face
+// of the card is read as before (lib/passportOcr.ts).
+//
+// The result is a review form, not a fill-and-forget: every field is
+// editable and carries a note saying how far it can be trusted (verified by
+// a check digit, agreeing with the MRZ, a single unchecked reading, or in
+// conflict with the MRZ). Nothing reaches the client form until the person
+// presses the apply button, and what they have corrected is what is applied.
+// The recognised TEXT stays available underneath, because OCR on a
+// security-patterned card is never going to be perfect.
 //
 // Two ways to get a photo in per side: pick an existing file, or shoot one
 // live via getUserMedia -- the desk scenario is a PC or tablet with a
@@ -36,8 +47,13 @@ export function PassportScanner({
   const [images, setImages] = useState<Record<Side, SideState>>({ front: null, back: null });
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState(0);
-  const [rawText, setRawText] = useState("");
-  const [guess, setGuess] = useState<ExtractedFields | null>(null);
+  const [result, setResult] = useState<ScanResult | null>(null);
+  // What the review form holds: starts as the scan's fields, then whatever the
+  // person types. `touched` marks the fields they changed -- a note about how
+  // sure the scanner was no longer describes a value the person rewrote.
+  const [values, setValues] = useState<ExtractedFields>({});
+  const [touched, setTouched] = useState<Set<FieldKey>>(new Set());
+  const [error, setError] = useState<string | null>(null);
   const [cameraOn, setCameraOn] = useState(false);
   const [cameraError, setCameraError] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -54,11 +70,17 @@ export function PassportScanner({
   // left-open stream is a lit camera light and a dangling permission grant.
   useEffect(() => () => stopCamera(), []);
 
+  const clearResult = () => {
+    setResult(null);
+    setValues({});
+    setTouched(new Set());
+    setError(null);
+  };
+
   const reset = () => {
     setImages({ front: null, back: null });
     setSide("front");
-    setRawText("");
-    setGuess(null);
+    clearResult();
     setProgress(0);
   };
 
@@ -83,8 +105,7 @@ export function PassportScanner({
 
   const setSideImage = (file: File) => {
     setImages((prev) => ({ ...prev, [side]: { file, url: URL.createObjectURL(file) } }));
-    setRawText("");
-    setGuess(null);
+    clearResult();
   };
 
   // A manual fallback next to recognize()'s own rotateAuto: OSD detection
@@ -123,73 +144,68 @@ export function PassportScanner({
   };
 
   const runOcr = async () => {
-    const sides = (["front", "back"] as Side[]).filter((s) => images[s]);
+    const sides = (["front", "back"] as Side[])
+      .filter((s) => images[s])
+      .map((s) => ({ side: s, file: images[s]!.file }));
     if (sides.length === 0) return;
     setRunning(true);
     setProgress(0);
-    setRawText("");
-    setGuess(null);
+    clearResult();
     try {
-      const { createWorker } = await import("tesseract.js");
-      // The real card (confirmed against an actual sample) prints every
-      // field bilingually in TAJIK/ENGLISH -- "Насаб/Surname", "Ном/Name" --
-      // not Tajik/Russian, which was the original guess before anyone had
-      // seen one. Loading rus for the second language left every Latin
-      // line with no matching model at all, so tesseract forced it through
-      // the Cyrillic one and produced noise ("Republic of Tajikistan" came
-      // back as "Кериьbc oг TaiiKisian") -- the Tajik lines actually came
-      // through fine even then (a plain surname read correctly), which is
-      // what pointed at the language pack rather than the image itself.
-      // Progress across N sides recognised in sequence on the one worker --
-      // each recognize() call reports its own 0..1 independently, so the
-      // overall percentage has to fold in which side is currently running.
-      let sideIndex = 0;
-      const onLog = (m: { status: string; progress: number }) => {
-        if (m.status === "recognizing text") {
-          setProgress(Math.round(((sideIndex + m.progress) / sides.length) * 100));
-        }
-      };
-      let worker;
-      try {
-        worker = await createWorker("tgk+eng", 1, { logger: onLog });
-      } catch {
-        try {
-          worker = await createWorker("tgk", 1, { logger: onLog });
-        } catch {
-          worker = await createWorker("eng", 1, { logger: onLog });
-        }
-      }
-      const texts: string[] = [];
-      for (sideIndex = 0; sideIndex < sides.length; sideIndex++) {
-        const file = images[sides[sideIndex]]?.file;
-        if (!file) continue;
-        // A phone photo taken across a desk is rarely dead straight -- a
-        // few degrees off is normal, and OCR accuracy falls off a cliff
-        // once text isn't close to horizontal. rotateAuto asks tesseract
-        // to detect and correct that itself before reading the page.
-        const { data } = await worker.recognize(file, { rotateAuto: true });
-        texts.push(data.text);
-      }
-      await worker.terminate();
-      const combined = texts.join("\n\n");
-      setRawText(combined);
-      setGuess(extractFields(combined));
+      const scan = await scanDocument(sides, { onProgress: setProgress });
+      setResult(scan);
+      setValues(scan.fields);
     } catch (err) {
-      setRawText(err instanceof Error ? `⚠ ${err.message}` : "⚠ error");
+      setError(err instanceof Error ? err.message : "error");
     }
     setRunning(false);
     setProgress(100);
   };
 
+  const editField = (key: FieldKey, value: string) => {
+    setValues((v) => ({ ...v, [key]: value }));
+    setTouched((prev) => new Set(prev).add(key));
+  };
+
   const apply = () => {
-    if (guess) onExtract(guess);
+    // Blank fields are dropped here as well as in the forms: a field the scan
+    // (and the person) left empty must never blank out something already typed.
+    const filled: ExtractedFields = {};
+    for (const key of REVIEW_FIELDS) {
+      const v = values[key]?.trim();
+      if (v) filled[key] = v;
+    }
+    onExtract(filled);
     setOpen(false);
     stopCamera();
     reset();
   };
 
-  const guessCount = guess ? Object.values(guess).filter(Boolean).length : 0;
+  const guessCount = REVIEW_FIELDS.filter((key) => values[key]?.trim()).length;
   const current = images[side];
+
+  const fieldLabels: Record<FieldKey, string> = {
+    name: t.clients.form.name,
+    passport: t.clients.form.passport,
+    birth_date: t.clients.form.birthDate,
+    passport_issued_by: t.clients.form.passportIssuedBy,
+    address: t.clients.form.address,
+  };
+  // How far each kind of reading can be trusted -- the wording is the point:
+  // green says a check digit (or a second reading) agrees, amber says look,
+  // red says the two readings of the same document disagree.
+  const confidenceView: Record<Confidence, { text: string; tone: "ok" | "look" | "bad" }> = {
+    check: { text: t.clients.form.scanConfCheck, tone: "ok" },
+    match: { text: t.clients.form.scanConfMatch, tone: "ok" },
+    fixed: { text: t.clients.form.scanConfFixed, tone: "look" },
+    single: { text: t.clients.form.scanConfSingle, tone: "look" },
+    conflict: { text: t.clients.form.scanConfConflict, tone: "bad" },
+  };
+  const toneClass = {
+    ok: "bg-[var(--wash-emerald)] text-[var(--wash-emerald-ink)] border-[var(--wash-emerald-border)]",
+    look: "bg-[var(--wash-amber)] text-[var(--wash-amber-ink)] border-[var(--wash-amber-border)]",
+    bad: "bg-[var(--wash-rose)] text-[var(--wash-rose-ink)] border-[var(--wash-rose-border)]",
+  };
 
   return (
     <>
@@ -371,29 +387,94 @@ export function PassportScanner({
               </div>
             )}
 
-            {rawText && (
-              <div className="flex flex-col gap-1">
-                <p className="text-xs font-medium text-[var(--ink-3)]">
-                  {t.clients.form.scanRawLabel}
-                </p>
-                <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded-lg border border-[var(--border-c)] bg-[var(--surface-2)] p-2.5 font-mono text-[11px] text-[var(--ink-2)]">
-                  {rawText.trim() || t.clients.form.scanEmpty}
-                </pre>
-              </div>
+            {error && (
+              <p className="rounded-lg border border-[var(--wash-rose-border)] bg-[var(--wash-rose)] px-3 py-2 text-xs text-[var(--wash-rose-ink)]">
+                {error}
+              </p>
             )}
 
-            {guess && guessCount > 0 && (
-              <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--wash-emerald-border)] bg-[var(--wash-emerald)] px-3 py-2.5">
-                <p className="text-xs text-[var(--wash-emerald-ink)]">
-                  {guessCount} {t.clients.form.scanFieldsFound}
-                </p>
-                <button
-                  type="button"
-                  onClick={apply}
-                  className="btn btn-primary btn-xs shrink-0"
+            {result && (
+              <div className="flex flex-col gap-3">
+                {/* The MRZ is the one part of the document that checks itself;
+                    saying plainly whether it was found tells the person how
+                    much of the form below is verified and how much is a read
+                    of printed text that still needs their eyes. */}
+                <p
+                  className={`rounded-lg border px-3 py-2 text-xs ${
+                    result.mrz && result.mrz.score >= 3 ? toneClass.ok : toneClass.look
+                  }`}
                 >
-                  {t.clients.form.scanApply}
-                </button>
+                  {!result.mrz
+                    ? t.clients.form.scanMrzMissing
+                    : result.mrz.score >= 3
+                      ? t.clients.form.scanMrzFound
+                      : t.clients.form.scanMrzPartial}
+                </p>
+                {result.warnings.map((w) =>
+                  w.kind === "expired" ? (
+                    <p key="expired" className={`rounded-lg border px-3 py-2 text-xs ${toneClass.bad}`}>
+                      {t.clients.form.scanExpired.replace("{date}", w.date)}
+                    </p>
+                  ) : null,
+                )}
+
+                <p className="text-xs font-medium text-[var(--ink-3)]">{t.clients.form.scanReviewTitle}</p>
+                <div className="flex flex-col gap-2.5">
+                  {REVIEW_FIELDS.map((key) => {
+                    const kind = result.confidence[key];
+                    const view = kind && !touched.has(key) ? confidenceView[kind] : null;
+                    return (
+                      <label key={key} className="flex flex-col gap-1 text-xs">
+                        <span className="font-medium text-[var(--ink-2)]">{fieldLabels[key]}</span>
+                        <input
+                          type={key === "birth_date" ? "date" : "text"}
+                          value={values[key] ?? ""}
+                          onChange={(e) => editField(key, e.target.value)}
+                          className="h-9 rounded-lg border border-[var(--field-border)] bg-[var(--field-bg)] px-3 text-sm text-[var(--ink-1)] transition-colors focus:border-[var(--field-focus-border)] focus:outline-none focus:ring-2 focus:ring-[var(--field-focus-ring)]"
+                        />
+                        {view && (
+                          <span className={`w-fit rounded-md border px-2 py-0.5 text-[11px] ${toneClass[view.tone]}`}>
+                            {view.text}
+                          </span>
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
+
+                <details className="text-xs">
+                  <summary className="cursor-pointer font-medium text-[var(--ink-3)]">
+                    {t.clients.form.scanRawLabel}
+                  </summary>
+                  <div className="mt-2 flex flex-col gap-2">
+                    {result.mrz && (
+                      <div className="flex flex-col gap-1">
+                        <p className="text-[11px] font-medium text-[var(--ink-3)]">{t.clients.form.scanMrzLines}</p>
+                        <pre className="overflow-x-auto rounded-lg border border-[var(--border-c)] bg-[var(--surface-2)] p-2.5 font-mono text-[11px] text-[var(--ink-2)]">
+                          {result.mrz.lines.join("\n")}
+                        </pre>
+                      </div>
+                    )}
+                    <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded-lg border border-[var(--border-c)] bg-[var(--surface-2)] p-2.5 font-mono text-[11px] text-[var(--ink-2)]">
+                      {result.rawText.trim() || t.clients.form.scanEmpty}
+                    </pre>
+                  </div>
+                </details>
+
+                {guessCount > 0 && (
+                  <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--wash-emerald-border)] bg-[var(--wash-emerald)] px-3 py-2.5">
+                    <p className="text-xs text-[var(--wash-emerald-ink)]">
+                      {guessCount} {t.clients.form.scanFieldsFound}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={apply}
+                      className="btn btn-primary btn-xs shrink-0"
+                    >
+                      {t.clients.form.scanApply}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>

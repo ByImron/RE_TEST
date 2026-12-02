@@ -58,6 +58,13 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 Ночные задачи уже описаны в [`vercel.json`](vercel.json) (05:00 UTC) — Vercel
 подхватит их сам и сам подставит `CRON_SECRET` в заголовок `Authorization`.
 
+Сканер паспорта распознаёт текст прямо в браузере, без внешних сервисов. Его
+файлы (движок распознавания и модели таджикского и английского, около 30 МБ)
+копируются в `public/ocr/` перед каждой сборкой и запуском `npm run dev`
+([`scripts/copy-ocr-assets.mjs`](scripts/copy-ocr-assets.mjs)) — настраивать
+ничего не нужно. Если копирование не удалось, сканер сам возьмёт те же файлы
+с CDN jsDelivr, как раньше.
+
 **Deploy.**
 
 ### 4. Первый вход
