@@ -16,6 +16,7 @@ import { useSettings } from "@/lib/settings/SettingsProvider";
 import { useRole } from "@/lib/auth/useRole";
 import { ChangePasswordCard } from "@/components/ChangePasswordCard";
 import {
+  ArrowUpRightIcon,
   BuildingIcon,
   CalendarIcon,
   DocumentIcon,
@@ -40,6 +41,9 @@ import type { SettingsInput } from "@/lib/settings/types";
 import { PageTitle } from "@/components/PageTitle";
 import { FinanceSettings } from "@/components/finance/FinanceSettings";
 import { NavVisibility } from "@/components/settings/NavVisibility";
+import { PaidSmsCard } from "@/components/settings/PaidSmsCard";
+import { TelegramSettings } from "@/components/settings/TelegramSettings";
+import { BackupSettings } from "@/components/settings/BackupSettings";
 import { documentFont } from "@/lib/documentFont";
 
 const FIELD_CLASS =
@@ -55,8 +59,8 @@ const PAYMENT_SMS_PLACEHOLDERS = [
 
 const TASK_SMS_PLACEHOLDERS = ["assignee", "title", "due_date"];
 
-type TabId = "company" | "appearance" | "menu" | "sms" | "finance" | "access" | "data";
-const TAB_IDS: TabId[] = ["company", "appearance", "menu", "sms", "finance", "access", "data"];
+type TabId = "company" | "appearance" | "menu" | "sms" | "telegram" | "finance" | "access" | "data";
+const TAB_IDS: TabId[] = ["company", "appearance", "menu", "sms", "telegram", "finance", "access", "data"];
 
 const EMPTY: SettingsInput = {
   sms_provider: "",
@@ -385,6 +389,7 @@ function SettingsView() {
     { id: "appearance", label: t.settings.tabs.appearance, hint: t.settings.tabs.appearanceHint, icon: <PaletteIcon /> },
     { id: "menu", label: t.settings.tabs.menu, hint: t.settings.tabs.menuHint, icon: <ListIcon /> },
     { id: "sms", label: t.settings.tabs.sms, hint: t.settings.tabs.smsHint, icon: <MailIcon /> },
+    { id: "telegram", label: t.settings.tabs.telegram, hint: t.settings.tabs.telegramHint, icon: <ArrowUpRightIcon /> },
     { id: "finance", label: t.settings.tabs.finance, hint: t.settings.tabs.financeHint, icon: <WalletIcon /> },
     { id: "access", label: t.settings.tabs.access, hint: t.settings.tabs.accessHint, icon: <ShieldIcon /> },
     { id: "data", label: t.settings.tabs.data, hint: t.settings.tabs.dataHint, icon: <DocumentIcon /> },
@@ -636,6 +641,10 @@ function SettingsView() {
                 />
               </SettingsCard>
 
+              {/* «Спасибо, получили» через N минут после оплаты (блок 087) --
+                  своя кнопка сохранения, отдельно от общей формы. */}
+              <PaidSmsCard onMessage={(text, ok) => setToast({ message: text, type: ok ? "success" : "error" })} />
+
               {/* Compact inline test-send: one row, phone + button -- saves the
                   form first so the API key/sender it tests is exactly what's on
                   screen, then fires one real SMS through the gateway so a broken
@@ -690,6 +699,11 @@ function SettingsView() {
           )}
 
           {/* ------------------------------------------------ access */}
+          {/* ------------------------------------------------ telegram */}
+          {tab === "telegram" && (
+            <TelegramSettings onMessage={(text, ok) => setToast({ message: text, type: ok ? "success" : "error" })} />
+          )}
+
           {/* ------------------------------------------------ menu */}
           {tab === "menu" && (
             <SettingsCard title={t.settings.menu.title} hint={t.settings.menu.hint} icon={<ListIcon />}>
@@ -741,37 +755,40 @@ function SettingsView() {
 
           {/* ------------------------------------------------ data */}
           {tab === "data" && (
-            <SettingsCard
-              title={t.settings.backup.title}
-              hint={t.settings.backup.hint}
-              icon={<DocumentIcon />}
-            >
-              <div className="flex flex-wrap items-end gap-3">
-                <Field label={t.settings.backup.select} className="min-w-52 max-w-sm flex-1">
-                  <select
-                    value={reportBuilding}
-                    onChange={(e) => setReportBuilding(e.target.value)}
-                    className={FIELD_CLASS}
+            <>
+              <BackupSettings onMessage={(text, ok) => setToast({ message: text, type: ok ? "success" : "error" })} />
+              <SettingsCard
+                title={t.settings.backup.title}
+                hint={t.settings.backup.hint}
+                icon={<DocumentIcon />}
+              >
+                <div className="flex flex-wrap items-end gap-3">
+                  <Field label={t.settings.backup.select} className="min-w-52 max-w-sm flex-1">
+                    <select
+                      value={reportBuilding}
+                      onChange={(e) => setReportBuilding(e.target.value)}
+                      className={FIELD_CLASS}
+                    >
+                      {buildings.length === 0 && <option value="">—</option>}
+                      {buildings.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Link
+                    href={reportBuilding ? `/buildings/${reportBuilding}/report` : "#"}
+                    aria-disabled={!reportBuilding}
+                    className={`btn btn-primary btn-md ${
+                      reportBuilding ? "" : "pointer-events-none opacity-40"
+                    }`}
                   >
-                    {buildings.length === 0 && <option value="">—</option>}
-                    {buildings.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.name}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Link
-                  href={reportBuilding ? `/buildings/${reportBuilding}/report` : "#"}
-                  aria-disabled={!reportBuilding}
-                  className={`btn btn-primary btn-md ${
-                    reportBuilding ? "" : "pointer-events-none opacity-40"
-                  }`}
-                >
-                  <DocumentIcon className="h-4 w-4" /> {t.settings.backup.open}
-                </Link>
-              </div>
-            </SettingsCard>
+                    <DocumentIcon className="h-4 w-4" /> {t.settings.backup.open}
+                  </Link>
+                </div>
+              </SettingsCard>
+            </>
           )}
 
           <SaveBar

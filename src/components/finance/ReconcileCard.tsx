@@ -37,6 +37,16 @@ type CheckResult = {
     amount: number;
     currency: string;
   }>;
+  // Block 086: income in another currency than its contract (the contract's
+  // currency was changed after the payment). Missing on an older database.
+  currency_drift?: Array<{
+    contract_id: string;
+    number: string | null;
+    client: string | null;
+    entry_currency: string;
+    contract_currency: string;
+    amount: number;
+  }>;
   duplicate_categories: Array<{ kind: string; name: string; ids: string[]; count: number }>;
 };
 
@@ -114,12 +124,14 @@ export function ReconcileCard() {
       )
     : [];
   const negatives = balances ? balances.negative_cash.length + balances.overspent.length : 0;
+  const currencyDrift = result?.currency_drift ?? [];
   const ok =
     result !== null &&
     negatives === 0 &&
     mismatched.length === 0 &&
     result.gaps.length === 0 &&
     result.building_drift.length === 0 &&
+    currencyDrift.length === 0 &&
     result.duplicate_categories.length === 0 &&
     result.rollup_mismatch === 0;
 
@@ -215,20 +227,41 @@ export function ReconcileCard() {
           <p className="mt-2 text-xs leading-snug opacity-80">{t.finance.check.repairHint}</p>
         </div>
       )}
-      {result && result.building_drift.length > 0 && (
+      {result && (result.building_drift.length > 0 || currencyDrift.length > 0) && (
         <div className="rounded-xl bg-[var(--wash-amber)] px-4 py-3 text-[var(--wash-amber-ink)]">
-          <p className="text-sm font-semibold">{t.finance.check.driftTitle}</p>
-          <ul className="mt-1.5 flex flex-col gap-1 text-sm">
-            {result.building_drift.map((d, i) => (
-              <li key={`${d.contract_id}-${i}`}>
-                {t.finance.check.driftLine
-                  .replace("{n}", d.number ?? "—")
-                  .replace("{client}", d.client ?? "—")
-                  .replace("{sum}", `${nf.format(d.amount)} ${d.currency}`)
-                  .replace("{building}", d.current_building ?? t.finance.companyWide)}
-              </li>
-            ))}
-          </ul>
+          {currencyDrift.length > 0 && (
+            <>
+              <p className="text-sm font-semibold">{t.finance.check.currencyDriftTitle}</p>
+              <ul className="mb-2 mt-1.5 flex flex-col gap-1 text-sm">
+                {currencyDrift.map((d, i) => (
+                  <li key={`${d.contract_id}-c${i}`}>
+                    {t.finance.check.currencyDriftLine
+                      .replace("{n}", d.number ?? "—")
+                      .replace("{client}", d.client ?? "—")
+                      .replace("{sum}", nf.format(d.amount))
+                      .replace("{from}", d.entry_currency)
+                      .replace("{to}", d.contract_currency)}
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          {result.building_drift.length > 0 && (
+            <>
+              <p className="text-sm font-semibold">{t.finance.check.driftTitle}</p>
+              <ul className="mt-1.5 flex flex-col gap-1 text-sm">
+                {result.building_drift.map((d, i) => (
+                  <li key={`${d.contract_id}-${i}`}>
+                    {t.finance.check.driftLine
+                      .replace("{n}", d.number ?? "—")
+                      .replace("{client}", d.client ?? "—")
+                      .replace("{sum}", `${nf.format(d.amount)} ${d.currency}`)
+                      .replace("{building}", d.current_building ?? t.finance.companyWide)}
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
           {role === "admin" && (
             <button
               type="button"

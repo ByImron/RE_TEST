@@ -10396,3 +10396,1864 @@ end;
 $$;
 
 notify pgrst, 'reload schema';
+
+-- ############################################################
+-- ### 086_finance_paid_from_and_contract_sync.sql
+-- ############################################################
+
+-- ============================================================
+-- 086: ФИНАНСЫ -- два найденных расхождения в деньгах.
+--
+-- 1) ЧЬИ ДЕНЬГИ ПОТРАЧЕНЫ: КАССЫ ИЛИ ПОДОТЧЁТНЫЕ.
+--    До сих пор это решалось по человеку: «ему когда-нибудь выдавали под
+--    отчёт» -- значит, любой его расход тратит его подотчётные деньги. Когда
+--    снабженца переводили в бухгалтеры (или бухгалтеру однажды выдавали деньги
+--    под отчёт), все его дальнейшие расходы из кассы шли в счёт старого
+--    подотчёта: касса не уменьшалась, а расход больше остатка подотчёта база
+--    отклоняла, хотя в кассе деньги были (проверено на копии базы).
+--    Теперь у каждого расхода есть отметка paid_from ('company' -- касса,
+--    'personal' -- деньги на руках), её ставит БАЗА в момент ввода по уровню
+--    доступа того, кто вводит: «только свои расходы» (снабженец) -- personal,
+--    остальные -- company. Отметка потом не меняется (как автор и день ввода).
+--    Расходы, введённые до этого блока, получают отметку по старому правилу
+--    один раз (строки без отметки): все цифры кассы и подотчёта остаются
+--    ровно такими, какими были.
+--
+-- 2) ПРИХОД ИЗ ПЛАТЕЖА НЕ СЛЕДОВАЛ ЗА ДОГОВОРОМ.
+--    Строка прихода повторяет платёж по договору (блок 066), но обновлялась
+--    только при правке самого платежа. Сменили в договоре валюту (сомони ->
+--    доллары), квартиру (другое здание) или клиента -- приход в «Финансах»
+--    оставался в старой валюте и на старом здании: 5 000 долларов числились
+--    в кассе как 5 000 сомони. Теперь правка договора, квартиры (здание,
+--    название) и имени клиента сразу переписывает его строки прихода.
+--    Уже разошедшиеся строки чинит кнопка сверки в «Финансах»
+--    (crm.finance_resync_buildings, теперь сверяет и валюту, и клиента) --
+--    не этот файл.
+--
+-- 3) Касса на экране считается той же формулой и из тех же строк, что и
+--    замок расхода (crm.finance_cash_value), а не из сводки по месяцам:
+--    цифра на экране и «доступно» в окне ввода больше не могут разойтись.
+--
+-- Идемпотентно. Новые функции -- без set search_path, все имена полные.
+-- ============================================================
+
+-- ---------- 1. отметка «чьи деньги» ----------
+alter table crm.finance_entries add column if not exists paid_from text;
+alter table crm.finance_entries drop constraint if exists finance_entries_paid_from_check;
+alter table crm.finance_entries
+  add constraint finance_entries_paid_from_check
+  check (paid_from is null or paid_from in ('company', 'personal'));
+
+create index if not exists finance_entries_personal_idx
+  on crm.finance_entries (created_by, currency)
+  where paid_from = 'personal';
+
+-- Тратит ли человек СЕЙЧАС свои деньги на руках: уровень «только свои
+-- расходы» (по роли снабженца или назначен отдельно), но не админ.
+create or replace function crm.finance_pays_personally(p_person uuid)
+returns boolean
+language sql
+stable
+security definer
+as $$
+  select coalesce((
+    select pr.role <> 'admin'
+       and coalesce(pr.finance_level, case when pr.role = 'procurement' then 'own' end) = 'own'
+    from crm.profiles pr
+    where pr.id = p_person
+  ), false);
+$$;
+
+create or replace function crm.finance_entries_paid_from()
+returns trigger
+language plpgsql
+security definer
+as $$
+begin
+  if new.kind <> 'expense' or new.contract_payment_id is not null then
+    new.paid_from := null;
+    return new;
+  end if;
+  if tg_op = 'UPDATE' and old.kind = 'expense' and old.paid_from is not null then
+    new.paid_from := old.paid_from;            -- отметка не меняется
+    return new;
+  end if;
+  new.paid_from := case
+    when new.created_by is not null and crm.finance_pays_personally(new.created_by) then 'personal'
+    else 'company'
+  end;
+  return new;
+end;
+$$;
+
+-- Имя с «y»: после finance_entries_stamp (там ставится автор) и до
+-- finance_entries_zz_guard (замок смотрит на отметку).
+drop trigger if exists finance_entries_y_paid_from on crm.finance_entries;
+create trigger finance_entries_y_paid_from
+  before insert or update on crm.finance_entries
+  for each row execute function crm.finance_entries_paid_from();
+
+-- Старые расходы -- один раз, по прежнему правилу (человеку выдавали под
+-- отчёт в этой валюте, или у него уровень «только свои»). Триггеры на время
+-- выключены: это не правка операции, а заполнение новой колонки, в журнале
+-- событий и в «изменено» ей не место. Второй запуск не находит пустых строк.
+do $backfill$
+begin
+  if exists (
+    select 1 from crm.finance_entries
+    where paid_from is null and kind = 'expense' and contract_payment_id is null
+  ) then
+    alter table crm.finance_entries disable trigger user;
+    update crm.finance_entries e
+       set paid_from = case
+         when e.created_by is not null and (
+           exists (select 1 from crm.finance_advances a
+                   where a.person_id = e.created_by and a.currency = e.currency)
+           or crm.finance_pays_personally(e.created_by)
+         ) then 'personal'
+         else 'company'
+       end
+     where e.paid_from is null and e.kind = 'expense' and e.contract_payment_id is null;
+    alter table crm.finance_entries enable trigger user;
+  end if;
+end
+$backfill$;
+
+-- ---------- те же формулы, теперь по отметке ----------
+create or replace function crm.finance_person_balance(p_person uuid, p_currency crm.currency)
+returns numeric
+language sql
+volatile
+security definer
+as $$
+  select
+    coalesce((select sum(a.amount) from crm.finance_advances a
+              where a.person_id = p_person and a.currency = p_currency), 0)
+    - coalesce((select sum(e.amount) from crm.finance_entries e
+                where e.created_by = p_person and e.paid_from = 'personal'
+                  and e.currency = p_currency), 0);
+$$;
+
+-- Деньги на руках у всех подотчётных в валюте (у каждого не меньше нуля:
+-- перерасход -- уже записанный расход).
+create or replace function crm.finance_on_hand_value(p_currency crm.currency)
+returns numeric
+language sql
+volatile
+security definer
+as $$
+  select coalesce(sum(greatest(h.issued - coalesce(s.spent, 0), 0)), 0)
+  from (
+    select a.person_id, sum(a.amount) as issued
+    from crm.finance_advances a where a.currency = p_currency group by a.person_id
+  ) h
+  left join (
+    select e.created_by as person_id, sum(e.amount) as spent
+    from crm.finance_entries e
+    where e.paid_from = 'personal' and e.currency = p_currency
+    group by e.created_by
+  ) s on s.person_id = h.person_id;
+$$;
+
+create or replace function crm.finance_cash_value(p_currency crm.currency)
+returns numeric
+language sql
+volatile
+security definer
+as $$
+  select
+    coalesce((
+      select coalesce(sum(e.amount) filter (where e.kind = 'income'), 0)
+           - coalesce(sum(e.amount) filter (where e.kind = 'expense'), 0)
+      from crm.finance_entries e where e.currency = p_currency
+    ), 0)
+    - crm.finance_on_hand_value(p_currency);
+$$;
+
+-- Остался для совместимости: «человек тратит свои» -- по уровню доступа.
+create or replace function crm.finance_is_holder(p_person uuid, p_currency crm.currency)
+returns boolean
+language sql
+volatile
+security definer
+as $$
+  select crm.finance_pays_personally(p_person);
+$$;
+
+create or replace function crm.finance_entries_guard()
+returns trigger
+language plpgsql
+security definer
+as $$
+declare
+  v_need numeric;
+  v_have numeric;
+  v_personal boolean;
+begin
+  if auth.uid() is null then
+    return new;                              -- служебные задания, SQL-редактор
+  end if;
+  if new.kind <> 'expense' or new.contract_payment_id is not null then
+    return new;                              -- приход выводит кассу из нуля
+  end if;
+
+  v_personal := new.paid_from = 'personal';
+
+  -- Правка вверх проверяется на разницу; во всех остальных случаях (новая
+  -- запись, смена валюты или вида) -- на всю сумму.
+  if tg_op = 'UPDATE' and old.kind = 'expense' and old.currency = new.currency
+     and old.paid_from is not distinct from new.paid_from
+     and old.created_by is not distinct from new.created_by then
+    v_need := new.amount - old.amount;
+  else
+    v_need := new.amount;
+  end if;
+  if v_need <= 0.005 then
+    return new;
+  end if;
+
+  if v_personal then
+    perform pg_advisory_xact_lock(hashtextextended('finance:person:' || new.created_by::text || ':' || new.currency::text, 0));
+    v_have := crm.finance_person_balance(new.created_by, new.currency);
+  else
+    perform pg_advisory_xact_lock(hashtextextended('finance:company:' || new.currency::text, 0));
+    v_have := crm.finance_cash_value(new.currency);
+  end if;
+
+  if v_need > v_have + 0.005 then
+    raise exception using
+      errcode = 'P0001',
+      message = case when v_personal
+        then format('Недостаточно денег на руках: доступно %s %s, расход %s %s',
+                    round(greatest(v_have, 0), 2), new.currency, round(v_need, 2), new.currency)
+        else format('Недостаточно денег в кассе: доступно %s %s, расход %s %s',
+                    round(greatest(v_have, 0), 2), new.currency, round(v_need, 2), new.currency)
+      end,
+      hint = 'no_funds',
+      detail = jsonb_build_object(
+        'op', 'expense',
+        'scope', case when v_personal then 'personal' else 'company' end,
+        'currency', new.currency,
+        'available', round(greatest(v_have, 0), 2),
+        'requested', round(v_need, 2)
+      )::text;
+  end if;
+  return new;
+end;
+$$;
+
+create or replace function crm.finance_available()
+returns jsonb
+language plpgsql
+stable
+security definer
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_out jsonb := '[]'::jsonb;
+  c crm.currency;
+  v_personal boolean;
+begin
+  if v_uid is null or not (crm.can_manage_finance() or crm.is_finance_own()) then
+    return '[]'::jsonb;
+  end if;
+  v_personal := crm.finance_pays_personally(v_uid);
+  foreach c in array enum_range(null::crm.currency) loop
+    v_out := v_out || jsonb_build_array(jsonb_build_object(
+      'currency', c,
+      'scope', case when v_personal then 'personal' else 'company' end,
+      'available', case when v_personal then crm.finance_person_balance(v_uid, c)
+                        else crm.finance_cash_value(c) end,
+      'cash', case when crm.can_manage_finance() then crm.finance_cash_value(c) end
+    ));
+  end loop;
+  return v_out;
+end;
+$$;
+
+-- Касса для экранов: та же формула, что у замка. Видят те, кто видит финансы
+-- целиком; остальным -- пусто (как раньше давал RLS).
+create or replace function crm.finance_cash()
+returns jsonb
+language plpgsql
+stable
+security definer
+as $$
+begin
+  if auth.uid() is not null and not crm.can_view_finance() then
+    return '[]'::jsonb;
+  end if;
+  return coalesce((
+    select jsonb_agg(jsonb_build_object(
+             'currency', c.cur,
+             'value', crm.finance_cash_value(c.cur),
+             'on_hand', crm.finance_on_hand_value(c.cur)
+           ) order by c.cur)
+    from (
+      select distinct e.currency as cur from crm.finance_entries e
+      union
+      select distinct a.currency from crm.finance_advances a
+    ) c
+  ), '[]'::jsonb);
+end;
+$$;
+
+grant execute on function crm.finance_cash() to authenticated;
+
+create or replace function crm.finance_my_balance()
+returns jsonb
+language sql
+stable
+security definer
+as $$
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'currency', k.cur,
+    'issued', coalesce(a.issued, 0),
+    'spent', coalesce(s.spent, 0),
+    'balance', coalesce(a.issued, 0) - coalesce(s.spent, 0)
+  ) order by k.cur), '[]'::jsonb)
+  from (
+    select currency::text as cur from crm.finance_advances where person_id = auth.uid()
+    union
+    select currency::text from crm.finance_entries
+    where created_by = auth.uid() and paid_from = 'personal'
+  ) k
+  left join (
+    select currency::text as cur, sum(amount) as issued
+    from crm.finance_advances where person_id = auth.uid() group by currency
+  ) a on a.cur = k.cur
+  left join (
+    select currency::text as cur, sum(amount) as spent
+    from crm.finance_entries
+    where created_by = auth.uid() and paid_from = 'personal'
+    group by currency
+  ) s on s.cur = k.cur;
+$$;
+
+grant execute on function crm.finance_my_balance() to authenticated;
+
+create or replace function crm.finance_advance_people()
+returns jsonb
+language plpgsql
+stable
+security definer
+as $$
+begin
+  if not crm.can_view_finance() then
+    raise exception 'Недостаточно прав';
+  end if;
+  return coalesce((
+    select jsonb_agg(p.j order by p.email)
+    from (
+      select u.email::text as email,
+             jsonb_build_object(
+               'id', u.id,
+               'email', u.email,
+               'balances', coalesce((
+                 select jsonb_agg(jsonb_build_object(
+                          'currency', k.cur,
+                          'issued', coalesce(a.issued, 0),
+                          'given', coalesce(a.given, 0),
+                          'returned', coalesce(a.returned, 0),
+                          'spent', coalesce(s.spent, 0),
+                          'balance', coalesce(a.issued, 0) - coalesce(s.spent, 0)
+                        ) order by k.cur)
+                 from (
+                   select currency::text as cur from crm.finance_advances where person_id = u.id
+                   union
+                   select currency::text from crm.finance_entries
+                   where created_by = u.id and paid_from = 'personal'
+                 ) k
+                 left join (
+                   select currency::text as cur,
+                          sum(amount) as issued,
+                          coalesce(sum(amount) filter (where amount > 0), 0) as given,
+                          coalesce(-sum(amount) filter (where amount < 0), 0) as returned
+                   from crm.finance_advances where person_id = u.id group by currency
+                 ) a on a.cur = k.cur
+                 left join (
+                   select currency::text as cur, sum(amount) as spent
+                   from crm.finance_entries
+                   where created_by = u.id and paid_from = 'personal'
+                   group by currency
+                 ) s on s.cur = k.cur
+               ), '[]'::jsonb)
+             ) as j
+      from auth.users u
+      where exists (select 1 from crm.finance_advances a where a.person_id = u.id)
+         or exists (
+           select 1 from crm.profiles pr
+           where pr.id = u.id
+             and coalesce(pr.finance_level, case pr.role when 'procurement' then 'own' end) = 'own'
+         )
+    ) p
+  ), '[]'::jsonb);
+end;
+$$;
+
+grant execute on function crm.finance_advance_people() to authenticated;
+
+create or replace function crm.finance_cashflow(p_from date, p_to date)
+returns jsonb
+language sql
+stable
+security invoker
+as $$
+with
+months as materialized (
+  select g::date as month
+  from generate_series(date_trunc('month', p_from)::date, date_trunc('month', p_to)::date, interval '1 month') g
+),
+cur as materialized (
+  select unnest(enum_range(null::crm.currency)) as currency
+),
+grid as materialized (
+  select mo.month, c.currency from months mo cross join cur c
+),
+flow as materialized (
+  select m.month, m.currency,
+         coalesce(sum(m.total) filter (where m.kind = 'income'), 0) as income,
+         coalesce(sum(m.total) filter (where m.kind = 'expense'), 0) as expense
+  from crm.finance_monthly m
+  group by m.month, m.currency
+),
+adv as materialized (
+  select a.person_id, date_trunc('month', a.given_on)::date as month, a.currency, sum(a.amount) as amt
+  from crm.finance_advances a
+  group by 1, 2, 3
+),
+people as materialized (
+  select distinct person_id from crm.finance_advances
+),
+spent as materialized (
+  select e.created_by as person_id, date_trunc('month', e.occurred_on)::date as month,
+         e.currency, sum(e.amount) as amt
+  from crm.finance_entries e
+  where e.paid_from = 'personal'
+    and e.created_by in (select person_id from people)
+  group by 1, 2, 3
+),
+net as materialized (
+  select g.month, g.currency,
+         coalesce((select sum(f2.income - f2.expense) from flow f2
+                   where f2.currency = g.currency and f2.month <= g.month), 0) as net
+  from grid g
+),
+held as materialized (
+  select g.month, g.currency,
+         coalesce(sum(greatest(b.bal, 0)), 0) as on_hand
+  from grid g
+  left join lateral (
+    select p.person_id,
+           coalesce((select sum(a2.amt) from adv a2
+                     where a2.person_id = p.person_id and a2.currency = g.currency and a2.month <= g.month), 0)
+         - coalesce((select sum(s2.amt) from spent s2
+                     where s2.person_id = p.person_id and s2.currency = g.currency and s2.month <= g.month), 0) as bal
+    from people p
+  ) b on true
+  group by g.month, g.currency
+),
+series as (
+  select g.month, g.currency,
+         coalesce(f.income, 0) as income,
+         coalesce(f.expense, 0) as expense,
+         coalesce((select sum(a3.amt) from adv a3 where a3.month = g.month and a3.currency = g.currency), 0) as advances,
+         n.net - h.on_hand as cash_end
+  from grid g
+  left join flow f on f.month = g.month and f.currency = g.currency
+  join net n on n.month = g.month and n.currency = g.currency
+  join held h on h.month = g.month and h.currency = g.currency
+)
+select coalesce(jsonb_agg(jsonb_build_object(
+  'month', to_char(month, 'YYYY-MM'),
+  'currency', currency,
+  'income', income,
+  'expense', expense,
+  'advances', advances,
+  'cash_end', cash_end
+) order by month, currency), '[]'::jsonb)
+from series;
+$$;
+
+grant execute on function crm.finance_cashflow(date, date) to authenticated;
+
+revoke all on function crm.finance_pays_personally(uuid) from public, anon, authenticated;
+revoke all on function crm.finance_on_hand_value(crm.currency) from public, anon, authenticated;
+revoke all on function crm.finance_cash_value(crm.currency) from public, anon, authenticated;
+revoke all on function crm.finance_person_balance(uuid, crm.currency) from public, anon, authenticated;
+revoke all on function crm.finance_is_holder(uuid, crm.currency) from public, anon, authenticated;
+revoke all on function crm.finance_entries_guard() from public, anon, authenticated;
+revoke all on function crm.finance_entries_paid_from() from public, anon, authenticated;
+
+-- ---------- 2. приход из платежа следует за договором ----------
+-- Переписывает строки прихода по платежам договоров из списка: валюта,
+-- здание (по квартире), клиент, подпись «Договор №…, квартира».
+create or replace function crm.finance_sync_contract_mirrors(p_contract_ids uuid[])
+returns integer
+language plpgsql
+security definer
+as $$
+declare
+  v_count integer;
+begin
+  with src as (
+    select p.id as payment_id,
+           c.currency,
+           o.building_id,
+           cl.name as client_name,
+           concat_ws(', ',
+             case when nullif(c.number, '') is not null then 'Договор №' || c.number end,
+             o.name) as note
+    from crm.contract_payments p
+    join crm.contracts c on c.id = p.contract_id
+    left join crm.objects o on o.id = c.object_id
+    left join crm.clients cl on cl.id = c.client_id
+    where p.contract_id = any(p_contract_ids)
+  ),
+  upd as (
+    update crm.finance_entries fe
+       set currency = src.currency,
+           building_id = src.building_id,
+           counterparty = src.client_name,
+           note = src.note
+      from src
+     where fe.contract_payment_id = src.payment_id
+       and (fe.currency is distinct from src.currency
+            or fe.building_id is distinct from src.building_id
+            or fe.counterparty is distinct from src.client_name
+            or fe.note is distinct from src.note)
+    returning 1
+  )
+  select count(*) into v_count from upd;
+  return v_count;
+end;
+$$;
+
+revoke all on function crm.finance_sync_contract_mirrors(uuid[]) from public, anon, authenticated;
+
+create or replace function crm.contracts_sync_mirrors_trg()
+returns trigger
+language plpgsql
+security definer
+as $$
+begin
+  if new.currency is distinct from old.currency
+     or new.object_id is distinct from old.object_id
+     or new.client_id is distinct from old.client_id
+     or new.number is distinct from old.number then
+    perform crm.finance_sync_contract_mirrors(array[new.id]);
+  end if;
+  return null;
+end;
+$$;
+
+drop trigger if exists trg_contracts_sync_mirrors on crm.contracts;
+create trigger trg_contracts_sync_mirrors
+  after update on crm.contracts
+  for each row execute function crm.contracts_sync_mirrors_trg();
+
+create or replace function crm.objects_sync_mirrors_trg()
+returns trigger
+language plpgsql
+security definer
+as $$
+begin
+  if new.building_id is distinct from old.building_id or new.name is distinct from old.name then
+    perform crm.finance_sync_contract_mirrors(
+      array(select c.id from crm.contracts c where c.object_id = new.id));
+  end if;
+  return null;
+end;
+$$;
+
+drop trigger if exists trg_objects_sync_mirrors on crm.objects;
+create trigger trg_objects_sync_mirrors
+  after update on crm.objects
+  for each row execute function crm.objects_sync_mirrors_trg();
+
+create or replace function crm.clients_sync_mirrors_trg()
+returns trigger
+language plpgsql
+security definer
+as $$
+begin
+  if new.name is distinct from old.name then
+    perform crm.finance_sync_contract_mirrors(
+      array(select c.id from crm.contracts c where c.client_id = new.id));
+  end if;
+  return null;
+end;
+$$;
+
+drop trigger if exists trg_clients_sync_mirrors on crm.clients;
+create trigger trg_clients_sync_mirrors
+  after update on crm.clients
+  for each row execute function crm.clients_sync_mirrors_trg();
+
+revoke all on function crm.contracts_sync_mirrors_trg() from public, anon, authenticated;
+revoke all on function crm.objects_sync_mirrors_trg() from public, anon, authenticated;
+revoke all on function crm.clients_sync_mirrors_trg() from public, anon, authenticated;
+
+-- Кнопка сверки: теперь пересобирает у приходов-зеркал всё (валюту, здание,
+-- клиента, подпись), а не только здание. Имя прежнее -- экран тот же.
+create or replace function crm.finance_resync_buildings()
+returns integer
+language plpgsql
+security definer
+as $$
+begin
+  if auth.uid() is not null and not crm.is_admin() then
+    raise exception 'Только администратор';
+  end if;
+  return crm.finance_sync_contract_mirrors(
+    array(select distinct p.contract_id
+          from crm.finance_entries fe
+          join crm.contract_payments p on p.id = fe.contract_payment_id));
+end;
+$$;
+
+grant execute on function crm.finance_resync_buildings() to authenticated;
+
+-- Сверка: добавлено currency_drift -- приходы-зеркала, чья валюта разошлась
+-- с валютой договора (деньги в чужой валюте кассы).
+create or replace function crm.finance_check()
+returns jsonb
+language plpgsql
+stable
+security definer
+as $$
+declare
+  v_mismatch integer;
+  v_payments jsonb;
+  v_gaps jsonb;
+  v_building_drift jsonb;
+  v_currency_drift jsonb;
+  v_dup_categories jsonb;
+  v_zero uuid := '00000000-0000-0000-0000-000000000000';
+begin
+  if auth.uid() is not null and not crm.can_view_finance() then
+    raise exception 'Недостаточно прав';
+  end if;
+
+  select count(*) into v_mismatch
+  from (
+    select date_trunc('month', occurred_on)::date as month, kind, currency,
+           coalesce(building_id, v_zero) as bk, coalesce(category_id, v_zero) as ck,
+           sum(amount) as total, count(*)::int as entries
+    from crm.finance_entries
+    group by 1, 2, 3, 4, 5
+  ) r
+  full join crm.finance_monthly m
+    on m.month = r.month and m.kind = r.kind and m.currency = r.currency
+   and m.building_key = r.bk and m.category_key = r.ck
+  where r.total is distinct from m.total or r.entries is distinct from m.entries;
+
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'currency', cur,
+    'dashboard', coalesce(d_total, 0),
+    'contracts', coalesce(c_total, 0), 'journal', coalesce(j_total, 0),
+    'contracts_count', coalesce(c_count, 0), 'journal_count', coalesce(j_count, 0)
+  ) order by cur), '[]'::jsonb)
+  into v_payments
+  from (
+    select coalesce(d.cur, c.cur, j.cur) as cur, d.total as d_total,
+           c.total as c_total, c.cnt as c_count, j.total as j_total, j.cnt as j_count
+    from (
+      select currency::text as cur, sum(paid_amount) as total
+      from crm.contracts group by currency
+    ) d
+    full join (
+      select ct.currency::text as cur, sum(p.amount) as total, count(*)::int as cnt
+      from crm.contract_payments p
+      join crm.contracts ct on ct.id = p.contract_id
+      where p.paid
+      group by ct.currency
+    ) c on c.cur = d.cur
+    full join (
+      select currency::text as cur, sum(amount) as total, count(*)::int as cnt
+      from crm.finance_entries
+      where contract_payment_id is not null
+      group by currency
+    ) j on j.cur = coalesce(d.cur, c.cur)
+  ) s;
+
+  select coalesce(jsonb_agg(g order by (g->>'gap')::numeric desc), '[]'::jsonb)
+  into v_gaps
+  from (
+    select jsonb_build_object(
+      'contract_id', c.id, 'number', c.number, 'client', cl.name,
+      'currency', c.currency, 'paid_amount', c.paid_amount,
+      'confirmed', coalesce(pp.total, 0),
+      'gap', c.paid_amount - coalesce(pp.total, 0)
+    ) as g
+    from crm.contracts c
+    left join crm.clients cl on cl.id = c.client_id
+    left join lateral (
+      select sum(p.amount) as total from crm.contract_payments p
+      where p.contract_id = c.id and p.paid
+    ) pp on true
+    where abs(c.paid_amount - coalesce(pp.total, 0)) > 0.005
+    order by abs(c.paid_amount - coalesce(pp.total, 0)) desc
+    limit 20
+  ) s;
+
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'contract_id', c.id, 'number', c.number, 'client', cl.name,
+    'entry_building', eb.name, 'current_building', ob.name,
+    'amount', fe.amount, 'currency', fe.currency
+  ) order by fe.amount desc), '[]'::jsonb)
+  into v_building_drift
+  from crm.finance_entries fe
+  join crm.contract_payments cp on cp.id = fe.contract_payment_id
+  join crm.contracts c on c.id = cp.contract_id
+  left join crm.clients cl on cl.id = c.client_id
+  join crm.objects o on o.id = c.object_id
+  left join crm.buildings eb on eb.id = fe.building_id
+  left join crm.buildings ob on ob.id = o.building_id
+  where fe.building_id is distinct from o.building_id
+  limit 20;
+
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'contract_id', c.id, 'number', c.number, 'client', cl.name,
+    'entry_currency', fe.currency, 'contract_currency', c.currency,
+    'amount', fe.amount
+  ) order by fe.amount desc), '[]'::jsonb)
+  into v_currency_drift
+  from crm.finance_entries fe
+  join crm.contract_payments cp on cp.id = fe.contract_payment_id
+  join crm.contracts c on c.id = cp.contract_id
+  left join crm.clients cl on cl.id = c.client_id
+  where fe.currency is distinct from c.currency
+  limit 20;
+
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'kind', kind, 'name', name, 'ids', ids, 'count', n
+  ) order by n desc, name), '[]'::jsonb)
+  into v_dup_categories
+  from (
+    select kind, min(name) as name, jsonb_agg(id order by created_at) as ids, count(*) as n
+    from crm.finance_categories
+    where code is null
+    group by kind, lower(trim(name))
+    having count(*) > 1
+  ) d;
+
+  return jsonb_build_object(
+    'rollup_mismatch', v_mismatch, 'payments', v_payments,
+    'gaps', v_gaps, 'building_drift', v_building_drift,
+    'currency_drift', v_currency_drift,
+    'duplicate_categories', v_dup_categories
+  );
+end;
+$$;
+
+grant execute on function crm.finance_check() to authenticated;
+
+notify pgrst, 'reload schema';
+
+-- ############################################################
+-- ### 087_sms_after_payment_and_jobs.sql
+-- ############################################################
+
+-- ============================================================
+-- 087: SMS КЛИЕНТУ ЧЕРЕЗ ЧАС ПОСЛЕ ОПЛАТЫ + учёт фоновых задач.
+--
+-- КАК РАБОТАЕТ. Принят платёж (в программе, любым экраном) -- база сама
+-- ставит в очередь crm.notification_queue одно SMS «спасибо, получили» с
+-- временем отправки «через N минут» (Настройки -> SMS, по умолчанию 60).
+-- Планировщик (блок 089) раз в несколько минут будит /api/cron/tick, тот
+-- забирает созревшие строки и отправляет их через тот же шлюз, что и
+-- напоминания. Текст собирается в момент отправки -- если сумму поправили
+-- в течение часа, уйдёт уже исправленная.
+--
+-- ЗАЩИТА ОТ ДУБЛЕЙ И ЛИШНЕГО:
+--   * один платёж -- одна строка очереди (уникальный ключ), повторное
+--     сохранение платежа второго SMS не ставит;
+--   * платёж удалили или сняли «оплачено» до отправки -- строка исчезает
+--     или отменяется, SMS не уходит;
+--   * строку забирает ровно один запуск (for update skip locked); строка,
+--     застрявшая «в отправке» (запуск оборвался), повторно НЕ отправляется,
+--     а помечается ошибкой -- лучше одно потерянное «спасибо», чем два;
+--   * несколько платежей одного договора подряд -- одно SMS на всю сумму,
+--     через N минут после последнего из них;
+--   * в очередь не попадают: платежи, внесённые без пользователя (SQL-
+--     редактор, ремонтные функции, восстановление из бэкапа), задним числом
+--     (дата платежа раньше чем 3 дня назад) и пока функция выключена.
+--
+-- crm.job_runs -- когда и с каким результатом последний раз отработали
+-- фоновые задачи (утренний/вечерний отчёт, бэкап, сам планировщик); по ней
+-- же одна задача не запускается дважды за день, даже если два вызова
+-- планировщика пришли одновременно.
+--
+-- Идемпотентно. Новые функции -- без set search_path, все имена полные.
+-- ============================================================
+
+alter table crm.settings add column if not exists sms_paid_enabled boolean not null default false;
+alter table crm.settings add column if not exists sms_paid_template text;
+alter table crm.settings add column if not exists sms_paid_delay_minutes integer not null default 60;
+alter table crm.settings drop constraint if exists settings_sms_paid_delay_check;
+alter table crm.settings
+  add constraint settings_sms_paid_delay_check check (sms_paid_delay_minutes between 0 and 1440);
+
+create table if not exists crm.notification_queue (
+  id uuid primary key default gen_random_uuid(),
+  kind text not null,
+  payment_id uuid references crm.contract_payments(id) on delete cascade,
+  contract_id uuid references crm.contracts(id) on delete cascade,
+  send_after timestamptz not null,
+  status text not null default 'pending',
+  attempts integer not null default 0,
+  claimed_at timestamptz,
+  sent_at timestamptz,
+  phone text,
+  message text,
+  last_error text,
+  created_by uuid,
+  created_at timestamptz not null default now()
+);
+
+alter table crm.notification_queue drop constraint if exists notification_queue_status_check;
+alter table crm.notification_queue
+  add constraint notification_queue_status_check
+  check (status in ('pending', 'sending', 'sent', 'failed', 'skipped', 'cancelled'));
+
+create unique index if not exists notification_queue_payment_uidx
+  on crm.notification_queue (kind, payment_id) where payment_id is not null;
+create index if not exists notification_queue_due_idx
+  on crm.notification_queue (kind, send_after) where status = 'pending';
+create index if not exists notification_queue_recent_idx
+  on crm.notification_queue (created_at desc);
+
+alter table crm.notification_queue enable row level security;
+drop policy if exists "notification_queue_select" on crm.notification_queue;
+create policy "notification_queue_select" on crm.notification_queue
+  for select to authenticated using (crm.is_admin());
+grant select on crm.notification_queue to authenticated;
+grant all on crm.notification_queue to service_role;
+
+-- ---------- платёж -> строка очереди ----------
+create or replace function crm.enqueue_paid_sms()
+returns trigger
+language plpgsql
+security definer
+as $$
+declare
+  v_enabled boolean;
+  v_delay integer;
+begin
+  if not new.paid then
+    update crm.notification_queue
+       set status = 'cancelled'
+     where kind = 'sms_paid' and payment_id = new.id and status = 'pending';
+    return null;
+  end if;
+  if tg_op = 'UPDATE' and old.paid then
+    return null;                               -- уже был оплачен: ничего нового
+  end if;
+  if auth.uid() is null then
+    return null;                               -- SQL-редактор, ремонт, восстановление
+  end if;
+  if coalesce(new.paid_date, crm.finance_today()) < crm.finance_today() - 3 then
+    return null;                               -- внесён задним числом
+  end if;
+
+  select s.sms_paid_enabled, s.sms_paid_delay_minutes
+    into v_enabled, v_delay
+    from crm.settings s where s.id;
+  if not coalesce(v_enabled, false) then
+    return null;
+  end if;
+
+  insert into crm.notification_queue (kind, payment_id, contract_id, send_after, created_by)
+  values ('sms_paid', new.id, new.contract_id,
+          now() + make_interval(mins => coalesce(v_delay, 60)), auth.uid())
+  on conflict (kind, payment_id) where payment_id is not null
+  do update set status = 'pending',
+                send_after = excluded.send_after,
+                attempts = 0,
+                last_error = null
+          where crm.notification_queue.status = 'cancelled';
+
+  -- Несколько платежей одного договора подряд -- одно SMS на сумму: все
+  -- ждущие строки договора уходят вместе, через N минут после последнего.
+  update crm.notification_queue
+     set send_after = now() + make_interval(mins => coalesce(v_delay, 60))
+   where kind = 'sms_paid' and contract_id = new.contract_id and status = 'pending';
+  return null;
+end;
+$$;
+
+drop trigger if exists trg_enqueue_paid_sms on crm.contract_payments;
+create trigger trg_enqueue_paid_sms
+  after insert or update of paid on crm.contract_payments
+  for each row execute function crm.enqueue_paid_sms();
+
+-- ---------- забрать созревшее (только сервер) ----------
+create or replace function crm.notification_claim(p_kind text, p_limit integer default 50)
+returns setof crm.notification_queue
+language plpgsql
+security definer
+as $$
+begin
+  -- Застрявшие «в отправке» дольше 15 минут: запуск оборвался посреди
+  -- отправки. Не повторяем (могло уйти) -- помечаем ошибкой.
+  update crm.notification_queue
+     set status = 'failed',
+         last_error = coalesce(last_error, 'Отправка прервалась; повтор не делается, чтобы клиент не получил два SMS')
+   where kind = p_kind and status = 'sending' and claimed_at < now() - interval '15 minutes';
+
+  return query
+  update crm.notification_queue q
+     set status = 'sending', claimed_at = now(), attempts = q.attempts + 1
+   where q.id in (
+     select x.id from crm.notification_queue x
+      where x.kind = p_kind and x.status = 'pending' and x.send_after <= now()
+      order by x.send_after
+      limit greatest(1, least(coalesce(p_limit, 50), 500))
+      for update skip locked
+   )
+  returning q.*;
+end;
+$$;
+
+-- Итог по строке: sent / skipped / failed, либо retry -- вернуть в очередь
+-- через p_retry_minutes (после третьей попытки -- failed).
+create or replace function crm.notification_finish(
+  p_id uuid,
+  p_status text,
+  p_phone text default null,
+  p_message text default null,
+  p_error text default null,
+  p_retry_minutes integer default 15
+)
+returns void
+language plpgsql
+security definer
+as $$
+begin
+  if p_status not in ('sent', 'skipped', 'failed', 'retry') then
+    raise exception 'Неизвестный итог: %', p_status;
+  end if;
+  update crm.notification_queue q
+     set status = case
+                    when p_status = 'retry' and q.attempts < 3 then 'pending'
+                    when p_status = 'retry' then 'failed'
+                    else p_status
+                  end,
+         send_after = case when p_status = 'retry' then now() + make_interval(mins => coalesce(p_retry_minutes, 15))
+                           else q.send_after end,
+         sent_at = case when p_status = 'sent' then now() else q.sent_at end,
+         phone = coalesce(p_phone, q.phone),
+         message = coalesce(p_message, q.message),
+         last_error = case when p_status = 'sent' then null else p_error end
+   where q.id = p_id and q.status = 'sending';
+end;
+$$;
+
+revoke all on function crm.notification_claim(text, integer) from public, anon, authenticated;
+revoke all on function crm.notification_finish(uuid, text, text, text, text, integer) from public, anon, authenticated;
+revoke all on function crm.enqueue_paid_sms() from public, anon, authenticated;
+grant execute on function crm.notification_claim(text, integer) to service_role;
+grant execute on function crm.notification_finish(uuid, text, text, text, text, integer) to service_role;
+
+-- Сводка очереди для экрана настроек (только админ).
+create or replace function crm.notification_stats(p_kind text default 'sms_paid')
+returns jsonb
+language plpgsql
+stable
+security definer
+as $$
+begin
+  if auth.uid() is not null and not crm.is_admin() then
+    raise exception 'Только администратор';
+  end if;
+  return jsonb_build_object(
+    'pending', (select count(*) from crm.notification_queue where kind = p_kind and status in ('pending', 'sending')),
+    'sent_today', (select count(*) from crm.notification_queue
+                   where kind = p_kind and status = 'sent'
+                     and (sent_at at time zone coalesce((select s.time_zone from crm.settings s where s.id), 'Asia/Dushanbe'))::date
+                         = crm.finance_today()),
+    'failed_7d', (select count(*) from crm.notification_queue
+                  where kind = p_kind and status = 'failed' and created_at > now() - interval '7 days'),
+    'next_at', (select min(send_after) from crm.notification_queue where kind = p_kind and status = 'pending')
+  );
+end;
+$$;
+
+grant execute on function crm.notification_stats(text) to authenticated;
+
+-- ---------- фоновые задачи ----------
+create table if not exists crm.job_runs (
+  job text primary key,
+  last_day date,
+  started_at timestamptz,
+  finished_at timestamptz,
+  ok boolean,
+  result text
+);
+
+alter table crm.job_runs enable row level security;
+drop policy if exists "job_runs_select" on crm.job_runs;
+create policy "job_runs_select" on crm.job_runs
+  for select to authenticated using (crm.is_admin());
+grant select on crm.job_runs to authenticated;
+grant all on crm.job_runs to service_role;
+
+-- Занять задачу на день: true ровно у одного вызывающего; повтор в тот же
+-- день -- false. (Кнопки «сейчас» у админа задачу не занимают: ночной запуск
+-- от них не пропадает.)
+create or replace function crm.job_claim(p_job text, p_day date)
+returns boolean
+language plpgsql
+security definer
+as $$
+declare
+  v_ok boolean;
+begin
+  insert into crm.job_runs (job) values (p_job) on conflict (job) do nothing;
+  update crm.job_runs
+     set last_day = p_day,
+         started_at = now(), finished_at = null, ok = null, result = null
+   where job = p_job
+     and (last_day is null or last_day < p_day)
+  returning true into v_ok;
+  return coalesce(v_ok, false);
+end;
+$$;
+
+create or replace function crm.job_finish(p_job text, p_ok boolean, p_result text)
+returns void
+language sql
+security definer
+as $$
+  update crm.job_runs
+     set finished_at = now(), ok = p_ok, result = left(p_result, 2000)
+   where job = p_job;
+$$;
+
+-- Пульс планировщика: когда /api/cron/tick вызывали последний раз.
+create or replace function crm.job_heartbeat(p_job text, p_result text default null)
+returns void
+language sql
+security definer
+as $$
+  insert into crm.job_runs (job, started_at, finished_at, ok, result)
+  values (p_job, now(), now(), true, left(p_result, 2000))
+  on conflict (job) do update
+    set started_at = excluded.started_at, finished_at = excluded.finished_at,
+        ok = true, result = excluded.result;
+$$;
+
+revoke all on function crm.job_claim(text, date) from public, anon, authenticated;
+revoke all on function crm.job_finish(text, boolean, text) from public, anon, authenticated;
+revoke all on function crm.job_heartbeat(text, text) from public, anon, authenticated;
+grant execute on function crm.job_claim(text, date) to service_role;
+grant execute on function crm.job_finish(text, boolean, text) to service_role;
+grant execute on function crm.job_heartbeat(text, text) to service_role;
+
+-- Сегодня и «сейчас» по времени компании -- для планировщика.
+create or replace function crm.company_now()
+returns jsonb
+language sql
+stable
+security definer
+as $$
+  select jsonb_build_object(
+    'today', (now() at time zone tz)::date,
+    'time', to_char(now() at time zone tz, 'HH24:MI'),
+    'time_zone', tz
+  )
+  from (select coalesce((select s.time_zone from crm.settings s where s.id), 'Asia/Dushanbe') as tz) z;
+$$;
+
+grant execute on function crm.company_now() to authenticated, service_role;
+
+notify pgrst, 'reload schema';
+
+-- ############################################################
+-- ### 088_telegram_reports.sql
+-- ############################################################
+
+-- ============================================================
+-- 088: TELEGRAM -- утренний отчёт руководителю, итоги дня вечером,
+-- статус ночного бэкапа.
+--
+-- ПРИВЯЗКА. Токен бота -- только в переменной окружения TELEGRAM_BOT_TOKEN
+-- на сервере (в базу и в код не попадает). Админ в Настройках -> Telegram
+-- выбирает сотрудника и получает ссылку t.me/<бот>?start=<код>; сотрудник
+-- открывает её и жмёт Start -- бот запоминает его чат. Код одноразовый,
+-- живёт сутки, угадать его нельзя (122 случайных бита).
+--
+-- КТО ПОЛУЧАЕТ. Только админ и директор: в отчёте и продажи (должники,
+-- клиенты), и деньги компании (касса) -- остальные роли в программе видят
+-- только одно из двух. Человек потерял роль -- отчёты ему перестают уходить
+-- сами, без ручной чистки.
+--
+-- ЦИФРЫ ОТЧЁТА считает база (crm.report_digest) -- те же формулы, что у
+-- экранов: касса (crm.finance_cash), просрочка (crm.overdue_installments).
+--
+-- Идемпотентно. Новые функции -- без set search_path, все имена полные.
+-- ============================================================
+
+alter table crm.settings add column if not exists tg_morning_time time not null default '08:00';
+alter table crm.settings add column if not exists tg_evening_time time not null default '19:00';
+-- Имя бота (не секрет) -- чтобы строить ссылку t.me/<бот>?start=...
+alter table crm.settings add column if not exists tg_bot_username text;
+
+create table if not exists crm.telegram_recipients (
+  id uuid primary key default gen_random_uuid(),
+  chat_id bigint not null unique,
+  user_id uuid references auth.users(id) on delete cascade,
+  label text,
+  lang text not null default 'ru',
+  morning boolean not null default true,
+  evening boolean not null default true,
+  backup boolean not null default false,
+  active boolean not null default true,
+  linked_at timestamptz not null default now(),
+  last_sent_at timestamptz,
+  last_error text
+);
+
+alter table crm.telegram_recipients drop constraint if exists telegram_recipients_lang_check;
+alter table crm.telegram_recipients
+  add constraint telegram_recipients_lang_check check (lang in ('ru', 'tj'));
+
+alter table crm.telegram_recipients enable row level security;
+drop policy if exists "telegram_recipients_select" on crm.telegram_recipients;
+create policy "telegram_recipients_select" on crm.telegram_recipients
+  for select to authenticated using (crm.is_admin());
+drop policy if exists "telegram_recipients_update" on crm.telegram_recipients;
+create policy "telegram_recipients_update" on crm.telegram_recipients
+  for update to authenticated using (crm.is_admin()) with check (crm.is_admin());
+drop policy if exists "telegram_recipients_delete" on crm.telegram_recipients;
+create policy "telegram_recipients_delete" on crm.telegram_recipients
+  for delete to authenticated using (crm.is_admin());
+grant select, update, delete on crm.telegram_recipients to authenticated;
+grant all on crm.telegram_recipients to service_role;
+
+create table if not exists crm.telegram_link_codes (
+  code text primary key,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  lang text not null default 'ru',
+  morning boolean not null default true,
+  evening boolean not null default true,
+  backup boolean not null default false,
+  created_by uuid,
+  expires_at timestamptz not null
+);
+
+alter table crm.telegram_link_codes enable row level security;
+drop policy if exists "telegram_link_codes_select" on crm.telegram_link_codes;
+create policy "telegram_link_codes_select" on crm.telegram_link_codes
+  for select to authenticated using (crm.is_admin());
+drop policy if exists "telegram_link_codes_delete" on crm.telegram_link_codes;
+create policy "telegram_link_codes_delete" on crm.telegram_link_codes
+  for delete to authenticated using (crm.is_admin());
+grant select, delete on crm.telegram_link_codes to authenticated;
+grant all on crm.telegram_link_codes to service_role;
+
+-- Может ли человек получать отчёты: админ или директор.
+create or replace function crm.telegram_can_receive(p_user uuid)
+returns boolean
+language sql
+stable
+security definer
+as $$
+  select exists (
+    select 1 from crm.profiles p
+    where p.id = p_user and p.role in ('admin', 'director')
+  );
+$$;
+
+revoke all on function crm.telegram_can_receive(uuid) from public, anon, authenticated;
+
+-- Админ: код-приглашение для сотрудника.
+create or replace function crm.telegram_create_link(
+  p_user uuid,
+  p_lang text default 'ru',
+  p_morning boolean default true,
+  p_evening boolean default true,
+  p_backup boolean default false
+)
+returns text
+language plpgsql
+security definer
+as $$
+declare
+  v_code text := replace(gen_random_uuid()::text, '-', '');
+begin
+  if not crm.is_admin() then
+    raise exception 'Только администратор';
+  end if;
+  if not crm.telegram_can_receive(p_user) then
+    raise exception 'Отчёты получают только админ и директор';
+  end if;
+  delete from crm.telegram_link_codes where expires_at < now();
+  insert into crm.telegram_link_codes (code, user_id, lang, morning, evening, backup, created_by, expires_at)
+  values (v_code, p_user, case when p_lang = 'tj' then 'tj' else 'ru' end,
+          coalesce(p_morning, true), coalesce(p_evening, true), coalesce(p_backup, false),
+          auth.uid(), now() + interval '1 day');
+  return v_code;
+end;
+$$;
+
+grant execute on function crm.telegram_create_link(uuid, text, boolean, boolean, boolean) to authenticated;
+
+-- Сервер (вебхук бота): человек нажал Start с кодом.
+create or replace function crm.telegram_redeem(p_code text, p_chat bigint, p_label text)
+returns jsonb
+language plpgsql
+security definer
+as $$
+declare
+  v crm.telegram_link_codes;
+begin
+  select * into v from crm.telegram_link_codes
+   where code = p_code and expires_at > now()
+   for update;
+  if not found then
+    return jsonb_build_object('ok', false, 'reason', 'bad_code');
+  end if;
+  delete from crm.telegram_link_codes where code = p_code;
+  if not crm.telegram_can_receive(v.user_id) then
+    return jsonb_build_object('ok', false, 'reason', 'no_role');
+  end if;
+
+  insert into crm.telegram_recipients (chat_id, user_id, label, lang, morning, evening, backup, active)
+  values (p_chat, v.user_id, left(p_label, 120), v.lang, v.morning, v.evening, v.backup, true)
+  on conflict (chat_id) do update
+    set user_id = excluded.user_id, label = excluded.label, lang = excluded.lang,
+        morning = excluded.morning, evening = excluded.evening, backup = excluded.backup,
+        active = true, last_error = null;
+
+  insert into crm.audit_log (actor_id, action, entity_type, entity_id, details)
+  values (v.created_by, 'create', 'telegram_recipient', v.user_id,
+          jsonb_build_object('chat', p_label));
+
+  return jsonb_build_object(
+    'ok', true,
+    'lang', v.lang,
+    'email', (select u.email::text from auth.users u where u.id = v.user_id),
+    'morning', v.morning, 'evening', v.evening, 'backup', v.backup
+  );
+end;
+$$;
+
+-- Сервер: /stop в чате или бот заблокирован.
+create or replace function crm.telegram_set_active(p_chat bigint, p_active boolean, p_error text default null)
+returns void
+language sql
+security definer
+as $$
+  update crm.telegram_recipients
+     set active = p_active, last_error = p_error
+   where chat_id = p_chat;
+$$;
+
+-- Сервер: кому слать. p_kind: morning | evening | backup | any.
+-- finance -- видит ли человек деньги компании (как на экране «Молия»):
+-- директору, которому финансы закрыли, касса в отчёт не идёт.
+create or replace function crm.telegram_targets(p_kind text)
+returns table (chat_id bigint, lang text, user_id uuid, finance boolean)
+language sql
+stable
+security definer
+as $$
+  select r.chat_id, r.lang, r.user_id,
+         (p.role = 'admin'
+          or coalesce(p.finance_level, case p.role when 'director' then 'read' else 'none' end) in ('read', 'write'))
+  from crm.telegram_recipients r
+  join crm.profiles p on p.id = r.user_id
+  where r.active
+    and p.role in ('admin', 'director')
+    and case p_kind
+          when 'morning' then r.morning
+          when 'evening' then r.evening
+          when 'backup' then r.backup
+          else true
+        end;
+$$;
+
+create or replace function crm.telegram_mark_sent(p_chat bigint, p_error text default null)
+returns void
+language sql
+security definer
+as $$
+  update crm.telegram_recipients
+     set last_sent_at = case when p_error is null then now() else last_sent_at end,
+         last_error = p_error
+   where chat_id = p_chat;
+$$;
+
+revoke all on function crm.telegram_redeem(text, bigint, text) from public, anon, authenticated;
+revoke all on function crm.telegram_set_active(bigint, boolean, text) from public, anon, authenticated;
+revoke all on function crm.telegram_targets(text) from public, anon, authenticated;
+revoke all on function crm.telegram_mark_sent(bigint, text) from public, anon, authenticated;
+grant execute on function crm.telegram_redeem(text, bigint, text) to service_role;
+grant execute on function crm.telegram_set_active(bigint, boolean, text) to service_role;
+grant execute on function crm.telegram_targets(text) to service_role;
+grant execute on function crm.telegram_mark_sent(bigint, text) to service_role;
+
+-- ---------- цифры отчёта ----------
+-- p_flow_day -- за какой день движение (утром -- вчера, вечером -- сегодня);
+-- p_agenda_day -- на какой день «к оплате» и задачи (утром -- сегодня,
+-- вечером -- завтра). Просрочка и касса -- на сейчас.
+create or replace function crm.report_digest(p_flow_day date, p_agenda_day date)
+returns jsonb
+language plpgsql
+stable
+security definer
+as $$
+declare
+  v_tz text := coalesce((select s.time_zone from crm.settings s where s.id), 'Asia/Dushanbe');
+  v_today date := crm.finance_today();
+begin
+  if auth.uid() is not null and crm.my_role() not in ('admin', 'director') then
+    raise exception 'Только админ и директор';
+  end if;
+
+  return jsonb_build_object(
+    'company', (select s.company_name from crm.settings s where s.id),
+    'flow_day', p_flow_day,
+    'agenda_day', p_agenda_day,
+
+    'received', (
+      select coalesce(jsonb_agg(jsonb_build_object('currency', x.cur, 'total', x.total, 'count', x.n) order by x.cur), '[]'::jsonb)
+      from (
+        select c.currency::text as cur, sum(p.amount) as total, count(*)::int as n
+        from crm.contract_payments p
+        join crm.contracts c on c.id = p.contract_id
+        where p.paid and coalesce(p.paid_date, p.due_date) = p_flow_day
+        group by c.currency
+      ) x),
+
+    'top_payments', (
+      select coalesce(jsonb_agg(x.j order by x.amount desc), '[]'::jsonb)
+      from (
+        select p.amount,
+               jsonb_build_object('client', cl.name, 'amount', p.amount, 'currency', c.currency,
+                                  'number', c.number, 'object', o.name) as j
+        from crm.contract_payments p
+        join crm.contracts c on c.id = p.contract_id
+        left join crm.clients cl on cl.id = c.client_id
+        left join crm.objects o on o.id = c.object_id
+        where p.paid and coalesce(p.paid_date, p.due_date) = p_flow_day
+        order by p.amount desc
+        limit 5
+      ) x),
+
+    'new_contracts', (
+      select coalesce(jsonb_agg(jsonb_build_object('currency', x.cur, 'total', x.total, 'count', x.n) order by x.cur), '[]'::jsonb)
+      from (
+        select c.currency::text as cur, sum(c.amount) as total, count(*)::int as n
+        from crm.contracts c
+        where (c.created_at at time zone v_tz)::date = p_flow_day
+          and c.status <> 'cancelled'
+        group by c.currency
+      ) x),
+
+    'units', (
+      select coalesce(jsonb_object_agg(x.st, x.n), '{}'::jsonb)
+      from (select o.status::text as st, count(*)::int as n from crm.objects o group by o.status) x),
+
+    'finance_flow', (
+      select coalesce(jsonb_agg(jsonb_build_object('currency', x.cur, 'income', x.inc, 'expense', x.exp) order by x.cur), '[]'::jsonb)
+      from (
+        select e.currency::text as cur,
+               coalesce(sum(e.amount) filter (where e.kind = 'income'), 0) as inc,
+               coalesce(sum(e.amount) filter (where e.kind = 'expense'), 0) as exp
+        from crm.finance_entries e
+        where e.occurred_on = p_flow_day
+        group by e.currency
+      ) x),
+
+    'cash', crm.finance_cash(),
+
+    'overdue', (
+      select coalesce(jsonb_agg(jsonb_build_object('currency', x.cur, 'total', x.total, 'contracts', x.n) order by x.cur), '[]'::jsonb)
+      from (
+        select c.currency::text as cur, sum(oi.unpaid_amount) as total, count(distinct oi.contract_id)::int as n
+        from crm.overdue_installments oi
+        join crm.contracts c on c.id = oi.contract_id
+        where oi.due_date < v_today and oi.unpaid_amount > 0.005
+        group by c.currency
+      ) x),
+
+    'top_debtors', (
+      select coalesce(jsonb_agg(x.j order by x.total desc), '[]'::jsonb)
+      from (
+        select d.total,
+               jsonb_build_object('client', cl.name, 'total', d.total, 'currency', c.currency,
+                                  'number', c.number, 'days', v_today - d.earliest) as j
+        from (
+          select oi.contract_id, sum(oi.unpaid_amount) as total, min(oi.due_date) as earliest
+          from crm.overdue_installments oi
+          where oi.due_date < v_today and oi.unpaid_amount > 0.005
+          group by oi.contract_id
+        ) d
+        join crm.contracts c on c.id = d.contract_id
+        left join crm.clients cl on cl.id = c.client_id
+        order by d.total desc
+        limit 5
+      ) x),
+
+    'due', (
+      select coalesce(jsonb_agg(jsonb_build_object('currency', x.cur, 'total', x.total, 'count', x.n) order by x.cur), '[]'::jsonb)
+      from (
+        select c.currency::text as cur, sum(oi.unpaid_amount) as total, count(*)::int as n
+        from crm.overdue_installments oi
+        join crm.contracts c on c.id = oi.contract_id
+        where oi.due_date = p_agenda_day and oi.unpaid_amount > 0.005
+        group by c.currency
+      ) x),
+
+    'tasks', jsonb_build_object(
+      'due', (select count(*) from crm.tasks t where t.due_date = p_agenda_day and t.status <> 'done'),
+      'overdue', (select count(*) from crm.tasks t where t.due_date < v_today and t.status <> 'done')
+    )
+  );
+end;
+$$;
+
+grant execute on function crm.report_digest(date, date) to authenticated, service_role;
+
+notify pgrst, 'reload schema';
+
+-- ############################################################
+-- ### 089_backups_and_scheduler.sql
+-- ############################################################
+
+-- ============================================================
+-- 089: НОЧНОЙ БЭКАП, ВОССТАНОВЛЕНИЕ ИЗ ФАЙЛА, ПЛАНИРОВЩИК.
+--
+-- БЭКАП делает сервер (/api/cron/tick ночью или кнопка в Настройках ->
+-- Данные): все таблицы схемы crm -> JSON -> ZIP с шифрованием AES-256
+-- паролем из переменной окружения BACKUP_PASSWORD (открывается 7-Zip /
+-- WinRAR). Файл кладётся в ПРИВАТНЫЙ бакет crm-backups (видит только
+-- админ) и уходит письмом на адрес из настроек; копии и письма старше
+-- backup_keep_days (по умолчанию 7) удаляются сами. Файлы фото и планов
+-- (бакет crm-media) в бэкап не входят -- в нём ссылки на них.
+--
+-- ВОССТАНОВЛЕНИЕ -- только админ, только с предпросмотром и подтверждением:
+-- сервер раскладывает файл по crm.backup_stage кусками, затем ОДНА функция
+-- crm.backup_restore_apply в ОДНОЙ транзакции очищает таблицы и заливает
+-- данные из бэкапа. Ошибка на любой строке -- откат целиком, база остаётся
+-- как была. Перед восстановлением сервер сам делает бэкап текущего
+-- состояния (папка before-restore в том же бакете).
+--   * триггеры на время заливки выключены: журнал событий, «приход из
+--     платежа», замки кассы и SMS после оплаты не срабатывают на старые
+--     данные (очередь SMS очищается -- старые «спасибо» не уйдут);
+--   * сотрудники (учётные записи) живут не в crm, а в auth Supabase: строки,
+--     которые ссылаются на сотрудника, которого в этой базе нет, -- ссылка
+--     обнуляется (автор договора, журнал), строка пропускается (роль, доступ
+--     к ЖК), а если это деньги под отчёт -- восстановление отказывает и
+--     называет таких сотрудников (их надо сначала завести);
+--   * итоги по месяцам в финансах пересобираются из операций.
+--
+-- ПЛАНИРОВЩИК. Супабейс сам вызывает /api/cron/tick каждые 5 минут
+-- (pg_cron + pg_net), если в Vault лежат адрес программы и CRON_SECRET --
+-- работает при любом хостинге (Vercel, Cloudflare, свой сервер). Как
+-- положить их -- DEPLOY.md, раздел «Планировщик». Без них задание просто
+-- ничего не делает.
+--
+-- Идемпотентно. Новые функции -- без set search_path, все имена полные.
+-- ============================================================
+
+alter table crm.settings add column if not exists backup_enabled boolean not null default false;
+alter table crm.settings add column if not exists backup_email text;
+alter table crm.settings add column if not exists backup_time time not null default '02:00';
+alter table crm.settings add column if not exists backup_keep_days integer not null default 7;
+alter table crm.settings drop constraint if exists settings_backup_keep_days_check;
+alter table crm.settings
+  add constraint settings_backup_keep_days_check check (backup_keep_days between 1 and 60);
+
+-- ---------- приватный бакет ----------
+insert into storage.buckets (id, name, public)
+values ('crm-backups', 'crm-backups', false)
+on conflict (id) do update set public = false;
+
+drop policy if exists "crm-backups admin read" on storage.objects;
+create policy "crm-backups admin read" on storage.objects
+  for select to authenticated
+  using (bucket_id = 'crm-backups' and crm.is_admin());
+drop policy if exists "crm-backups admin upload" on storage.objects;
+create policy "crm-backups admin upload" on storage.objects
+  for insert to authenticated
+  with check (bucket_id = 'crm-backups' and crm.is_admin());
+drop policy if exists "crm-backups admin delete" on storage.objects;
+create policy "crm-backups admin delete" on storage.objects
+  for delete to authenticated
+  using (bucket_id = 'crm-backups' and crm.is_admin());
+
+-- ---------- что входит в бэкап ----------
+-- Не входят: служебное и временное (очереди, коды, сеансы устройств, сам
+-- склад восстановления) и итоги по месяцам (пересобираются из операций).
+create or replace function crm.backup_excluded()
+returns text[]
+language sql
+immutable
+as $$
+  select array['backup_stage', 'notification_queue', 'job_runs', 'telegram_link_codes',
+               'user_sessions', 'finance_monthly']::text[];
+$$;
+
+-- Таблицы в порядке заливки (сначала те, на кого ссылаются), с ключом и
+-- колонками (вычисляемые колонки не пишутся).
+create or replace function crm.backup_tables()
+returns jsonb
+language plpgsql
+stable
+security definer
+as $$
+declare
+  v_all text[];
+  v_order text[] := '{}';
+  v_t text;
+  v_progress boolean;
+begin
+  if auth.uid() is not null and not crm.is_admin() then
+    raise exception 'Только администратор';
+  end if;
+
+  select coalesce(array_agg(c.relname::text order by c.relname), '{}')
+    into v_all
+    from pg_catalog.pg_class c
+    join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+   where n.nspname = 'crm' and c.relkind in ('r', 'p') and not c.relispartition
+     and c.relname::text <> all (crm.backup_excluded());
+
+  loop
+    v_progress := false;
+    foreach v_t in array v_all loop
+      continue when v_t = any (v_order);
+      if not exists (
+        select 1
+          from pg_catalog.pg_constraint k
+          join pg_catalog.pg_class pc on pc.oid = k.confrelid
+          join pg_catalog.pg_namespace pn on pn.oid = pc.relnamespace
+         where k.contype = 'f'
+           and k.conrelid = format('crm.%I', v_t)::regclass
+           and pn.nspname = 'crm'
+           and pc.relname::text <> v_t
+           and pc.relname::text = any (v_all)
+           and pc.relname::text <> all (v_order)
+      ) then
+        v_order := v_order || v_t;
+        v_progress := true;
+      end if;
+    end loop;
+    exit when coalesce(array_length(v_order, 1), 0) = coalesce(array_length(v_all, 1), 0);
+    if not v_progress then
+      raise exception 'Циклические ссылки между таблицами: %', v_all;
+    end if;
+  end loop;
+
+  return (
+    select coalesce(jsonb_agg(jsonb_build_object(
+             'table', u.t,
+             'pk', (
+               select coalesce(jsonb_agg(a.attname::text order by array_position(i.indkey::int2[], a.attnum)), '[]'::jsonb)
+                 from pg_catalog.pg_index i
+                 join pg_catalog.pg_attribute a on a.attrelid = i.indrelid and a.attnum = any (i.indkey::int2[])
+                where i.indrelid = format('crm.%I', u.t)::regclass and i.indisprimary),
+             'columns', (
+               select coalesce(jsonb_agg(a.attname::text order by a.attnum), '[]'::jsonb)
+                 from pg_catalog.pg_attribute a
+                where a.attrelid = format('crm.%I', u.t)::regclass
+                  and a.attnum > 0 and not a.attisdropped and a.attgenerated = ''),
+             -- ссылки на сотрудников (auth.users): r/a -- без него нельзя,
+             -- n -- обнулить, c -- строку пропустить
+             'user_fks', (
+               select coalesce(jsonb_agg(jsonb_build_object('column', a.attname::text, 'action', k.confdeltype::text)
+                                         order by a.attname), '[]'::jsonb)
+                 from pg_catalog.pg_constraint k
+                 join pg_catalog.pg_attribute a on a.attrelid = k.conrelid and a.attnum = k.conkey[1]
+                where k.contype = 'f' and k.conrelid = format('crm.%I', u.t)::regclass
+                  and k.confrelid = 'auth.users'::regclass and array_length(k.conkey, 1) = 1)
+           ) order by u.ord), '[]'::jsonb)
+      from unnest(v_order) with ordinality as u(t, ord)
+  );
+end;
+$$;
+
+revoke all on function crm.backup_tables() from public, anon;
+grant execute on function crm.backup_tables() to authenticated, service_role;
+
+-- Склад восстановления: файл раскладывается кусками, потом одна транзакция.
+create table if not exists crm.backup_stage (
+  stage_id uuid not null,
+  table_name text not null,
+  chunk integer not null,
+  rows jsonb not null,
+  created_at timestamptz not null default now(),
+  primary key (stage_id, table_name, chunk)
+);
+
+alter table crm.backup_stage enable row level security;
+revoke all on crm.backup_stage from anon, authenticated;
+grant all on crm.backup_stage to service_role;
+
+-- Какие из сотрудников, упомянутых в бэкапе, отсутствуют в этой базе.
+create or replace function crm.backup_missing_users(p_ids uuid[])
+returns uuid[]
+language sql
+stable
+security definer
+as $$
+  select coalesce(array_agg(x.id), '{}')
+  from unnest(p_ids) as x(id)
+  where x.id is not null
+    and not exists (select 1 from auth.users u where u.id = x.id);
+$$;
+
+revoke all on function crm.backup_missing_users(uuid[]) from public, anon, authenticated;
+grant execute on function crm.backup_missing_users(uuid[]) to service_role;
+
+-- Сколько строк сейчас в каждой таблице бэкапа -- для предпросмотра.
+create or replace function crm.backup_current_counts()
+returns jsonb
+language plpgsql
+stable
+security definer
+as $$
+declare
+  v_out jsonb := '{}'::jsonb;
+  v_t text;
+  v_n bigint;
+begin
+  if auth.uid() is not null and not crm.is_admin() then
+    raise exception 'Только администратор';
+  end if;
+  for v_t in select x->>'table' from jsonb_array_elements(crm.backup_tables()) x loop
+    execute format('select count(*) from crm.%I', v_t) into v_n;
+    v_out := v_out || jsonb_build_object(v_t, v_n);
+  end loop;
+  return v_out;
+end;
+$$;
+
+revoke all on function crm.backup_current_counts() from public, anon;
+grant execute on function crm.backup_current_counts() to authenticated, service_role;
+
+-- ---------- восстановление: одна транзакция ----------
+-- Роли сотрудников: из бэкапа; у тех, кого в бэкапе нет (заведены позже),
+-- роль остаётся прежней; админ, который запустил восстановление, остаётся
+-- админом -- иначе он сам себя выкинет из программы.
+create or replace function crm.backup_restore_apply(p_stage uuid, p_actor uuid default null)
+returns jsonb
+language plpgsql
+security definer
+as $$
+declare
+  v_tables jsonb := crm.backup_tables();
+  v_names text[];
+  v_spec jsonb;
+  v_t text;
+  v_keys text[];
+  v_cols text[];
+  v_null_cols text[];
+  v_skip_cols text[];
+  v_c text;
+  v_select text;
+  v_where text;
+  v_n bigint;
+  v_missing bigint;
+  v_actor_admin boolean;
+  v_inserted jsonb := '{}'::jsonb;
+  v_skipped jsonb := '{}'::jsonb;
+  v_nulled jsonb := '{}'::jsonb;
+  v_kept integer := 0;
+begin
+  if auth.uid() is not null then
+    raise exception 'Восстановление запускает только сервер';
+  end if;
+  if not exists (select 1 from crm.backup_stage s where s.stage_id = p_stage) then
+    raise exception 'Нет загруженных данных для восстановления';
+  end if;
+  perform pg_advisory_xact_lock(hashtextextended('crm:backup_restore', 0));
+
+  select array_agg(x->>'table' order by o) into v_names
+    from jsonb_array_elements(v_tables) with ordinality as e(x, o);
+
+  -- 1. Деньги под отчёт и прочее «нельзя без сотрудника» (restrict / no
+  --    action на auth.users): такие сотрудники должны быть в этой базе.
+  for v_spec in select x from jsonb_array_elements(v_tables) x loop
+    v_t := v_spec->>'table';
+    for v_c in
+      select a.attname::text
+        from pg_catalog.pg_constraint k
+        join pg_catalog.pg_attribute a on a.attrelid = k.conrelid and a.attnum = k.conkey[1]
+       where k.contype = 'f' and k.conrelid = format('crm.%I', v_t)::regclass
+         and k.confrelid = 'auth.users'::regclass and array_length(k.conkey, 1) = 1
+         and k.confdeltype in ('a', 'r')
+    loop
+      execute format(
+        'select count(*) from crm.backup_stage s, jsonb_populate_recordset(null::crm.%I, s.rows) r
+          where s.stage_id = $1 and s.table_name = $2 and r.%I is not null
+            and not exists (select 1 from auth.users u where u.id = r.%I)',
+        v_t, v_c, v_c)
+        into v_missing using p_stage, v_t;
+      if v_missing > 0 then
+        raise exception using
+          message = format('В бэкапе есть записи (%s, %s шт.) сотрудников, которых нет в этой базе. Сначала заведите этих сотрудников, затем восстановите.', v_t, v_missing),
+          hint = 'missing_users';
+      end if;
+    end loop;
+  end loop;
+
+  v_actor_admin := exists (select 1 from crm.profiles p where p.id = p_actor and p.role = 'admin');
+  create temp table if not exists backup_keep_profiles on commit drop as
+    select * from crm.profiles where false;
+  delete from backup_keep_profiles;
+  insert into backup_keep_profiles select * from crm.profiles;
+
+  -- 2. Триггеры -- выкл., таблицы -- пусто (вместе с итогами и очередью SMS).
+  foreach v_t in array v_names loop
+    execute format('alter table crm.%I disable trigger user', v_t);
+  end loop;
+  execute 'truncate table '
+       || (select string_agg(format('crm.%I', t), ', ') from unnest(v_names) t)
+       || ', crm.finance_monthly, crm.notification_queue';
+
+  -- 3. Заливка в порядке ссылок.
+  for v_spec in select x from jsonb_array_elements(v_tables) x loop
+    v_t := v_spec->>'table';
+
+    select coalesce(array_agg(distinct k), '{}') into v_keys
+      from crm.backup_stage s, jsonb_array_elements(s.rows) r, jsonb_object_keys(r) k
+     where s.stage_id = p_stage and s.table_name = v_t;
+    continue when coalesce(array_length(v_keys, 1), 0) = 0;
+
+    select array_agg(c order by o) into v_cols
+      from jsonb_array_elements_text(v_spec->'columns') with ordinality as e(c, o)
+     where c = any (v_keys);
+    continue when coalesce(array_length(v_cols, 1), 0) = 0;
+
+    -- ссылки на сотрудников: set null -> обнулить, cascade -> пропустить строку
+    select coalesce(array_agg(a.attname::text) filter (where k.confdeltype = 'n'), '{}'),
+           coalesce(array_agg(a.attname::text) filter (where k.confdeltype = 'c'), '{}')
+      into v_null_cols, v_skip_cols
+      from pg_catalog.pg_constraint k
+      join pg_catalog.pg_attribute a on a.attrelid = k.conrelid and a.attnum = k.conkey[1]
+     where k.contype = 'f' and k.conrelid = format('crm.%I', v_t)::regclass
+       and k.confrelid = 'auth.users'::regclass and array_length(k.conkey, 1) = 1
+       and a.attname::text = any (v_cols);
+
+    select string_agg(
+             case when c = any (v_null_cols)
+                  then format('case when exists (select 1 from auth.users u where u.id = r.%1$I) then r.%1$I end', c)
+                  else format('r.%I', c) end,
+             ', ' order by o)
+      into v_select
+      from unnest(v_cols) with ordinality as e(c, o);
+
+    v_where := coalesce((
+      select string_agg(format(' and (r.%1$I is null or exists (select 1 from auth.users u where u.id = r.%1$I))', c), '')
+        from unnest(v_skip_cols) c), '');
+
+    foreach v_c in array v_null_cols || v_skip_cols loop
+      execute format(
+        'select count(*) from crm.backup_stage s, jsonb_populate_recordset(null::crm.%I, s.rows) r
+          where s.stage_id = $1 and s.table_name = $2 and r.%I is not null
+            and not exists (select 1 from auth.users u where u.id = r.%I)', v_t, v_c, v_c)
+        into v_missing using p_stage, v_t;
+      if v_missing > 0 then
+        if v_c = any (v_null_cols) then
+          v_nulled := v_nulled || jsonb_build_object(v_t || '.' || v_c, v_missing);
+        else
+          v_skipped := v_skipped || jsonb_build_object(v_t, coalesce((v_skipped->>v_t)::bigint, 0) + v_missing);
+        end if;
+      end if;
+    end loop;
+
+    execute format(
+      'insert into crm.%I (%s) select %s from crm.backup_stage s, jsonb_populate_recordset(null::crm.%I, s.rows) r
+        where s.stage_id = $1 and s.table_name = $2 %s order by s.chunk',
+      v_t,
+      (select string_agg(format('%I', c), ', ' order by o) from unnest(v_cols) with ordinality as e(c, o)),
+      v_select, v_t, v_where)
+      using p_stage, v_t;
+    get diagnostics v_n = row_count;
+    v_inserted := v_inserted || jsonb_build_object(v_t, v_n);
+  end loop;
+
+  insert into crm.settings (id) values (true) on conflict (id) do nothing;
+
+  -- роли тех, кого нет в бэкапе, -- прежние; запустивший админ -- админ
+  insert into crm.profiles
+  select k.* from backup_keep_profiles k
+   where exists (select 1 from auth.users u where u.id = k.id)
+     and not exists (select 1 from crm.profiles p where p.id = k.id);
+  get diagnostics v_kept = row_count;
+  if v_actor_admin then
+    update crm.profiles set role = 'admin' where id = p_actor and role <> 'admin';
+  end if;
+
+  -- 4. Триггеры -- обратно, итоги -- заново, склад -- пусто.
+  foreach v_t in array v_names loop
+    execute format('alter table crm.%I enable trigger user', v_t);
+  end loop;
+  perform crm.finance_rebuild_rollup();
+  delete from crm.backup_stage where stage_id = p_stage or created_at < now() - interval '1 day';
+
+  insert into crm.audit_log (actor_id, action, entity_type, entity_id, details)
+  values (
+    case when exists (select 1 from auth.users u where u.id = p_actor) then p_actor end,
+    'restore', 'backup', p_stage,
+    jsonb_build_object('inserted', v_inserted, 'skipped', v_skipped, 'nulled', v_nulled, 'kept_roles', v_kept)
+  );
+
+  return jsonb_build_object('inserted', v_inserted, 'skipped', v_skipped, 'nulled', v_nulled, 'kept_roles', v_kept);
+end;
+$$;
+
+revoke all on function crm.backup_restore_apply(uuid, uuid) from public, anon, authenticated;
+grant execute on function crm.backup_restore_apply(uuid, uuid) to service_role;
+
+-- ---------- планировщик: Supabase сам вызывает /api/cron/tick ----------
+-- Адрес программы и CRON_SECRET берутся из Vault (их кладёт админ сам, см.
+-- DEPLOY.md). Нет их -- ничего не делает.
+create or replace function crm.cron_tick_request()
+returns void
+language plpgsql
+security definer
+as $$
+declare
+  v_url text;
+  v_secret text;
+begin
+  begin
+    execute 'select decrypted_secret from vault.decrypted_secrets where name = $1' into v_url using 'crm_app_url';
+    execute 'select decrypted_secret from vault.decrypted_secrets where name = $1' into v_secret using 'crm_cron_secret';
+  exception when others then
+    return;
+  end;
+  if coalesce(v_url, '') = '' or coalesce(v_secret, '') = '' then
+    return;
+  end if;
+  execute 'select net.http_post(url := $1, body := $2, headers := $3, timeout_milliseconds := 300000)'
+    using rtrim(v_url, '/') || '/api/cron/tick',
+          '{}'::jsonb,
+          jsonb_build_object('Authorization', 'Bearer ' || v_secret, 'Content-Type', 'application/json');
+end;
+$$;
+
+revoke all on function crm.cron_tick_request() from public, anon, authenticated;
+
+do $cron$
+begin
+  if exists (select 1 from pg_catalog.pg_available_extensions where name = 'pg_cron')
+     and exists (select 1 from pg_catalog.pg_available_extensions where name = 'pg_net') then
+    begin
+      create extension if not exists pg_net with schema extensions;
+      create extension if not exists pg_cron;
+      execute $sql$select cron.schedule('crm-tick', '*/5 * * * *', 'select crm.cron_tick_request()')$sql$;
+    exception when others then
+      raise notice 'Планировщик не подключён (%). Включите pg_cron и pg_net в Database -> Extensions и запустите файл ещё раз.', sqlerrm;
+    end;
+  end if;
+end
+$cron$;
+
+notify pgrst, 'reload schema';
