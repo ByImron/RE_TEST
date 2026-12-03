@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { adminErrorMessage, checkAdmin, getServiceClient } from "@/lib/supabase/serviceClient";
 import { smsGatewayPhone } from "@/lib/phone";
 import { sendSms } from "@/lib/sms/gateway";
+import { readSmsApiKey } from "@/lib/sms/apiKey";
 import { renderContractTemplate } from "@/lib/contracts/renderTemplate";
 
 export const dynamic = "force-dynamic";
@@ -28,7 +29,8 @@ export async function POST(request: Request) {
   if (!admin.ok) return NextResponse.json({ error: adminErrorMessage(admin) }, { status: 403 });
 
   const { data: settings } = await supabase.from("settings").select("*").maybeSingle();
-  if (!settings?.sms_api_key || !settings?.sms_sender_name) {
+  const apiKey = await readSmsApiKey(supabase);
+  if (!apiKey || !settings?.sms_sender_name) {
     return NextResponse.json(
       { error: "Сначала укажите API-ключ и имя отправителя в настройках SMS." },
       { status: 400 }
@@ -77,7 +79,6 @@ export async function POST(request: Request) {
     buildingName = (b?.name as string | undefined) ?? null;
   }
 
-  const apiKey = settings.sms_api_key as string;
   const senderName = settings.sms_sender_name as string;
 
   let sent = 0;

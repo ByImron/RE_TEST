@@ -2,6 +2,7 @@ import { createClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 import { renderContractTemplate } from "@/lib/contracts/renderTemplate";
 import { smsGatewayPhone } from "@/lib/phone";
+import { readSmsApiKey } from "@/lib/sms/apiKey";
 
 export const dynamic = "force-dynamic";
 
@@ -37,7 +38,8 @@ export async function GET(request: Request) {
   if (!settings?.sms_enabled) {
     return NextResponse.json({ message: "SMS mailout is stopped, skipping" });
   }
-  if (!settings?.sms_api_key || !settings?.sms_sender_name) {
+  const apiKey = await readSmsApiKey(supabase);
+  if (!apiKey || !settings?.sms_sender_name) {
     return NextResponse.json({ message: "SMS not configured, skipping" });
   }
 
@@ -100,7 +102,7 @@ export async function GET(request: Request) {
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json",
-          Authorization: `Bearer ${settings.sms_api_key}`,
+          Authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify({
           telephone: phone,

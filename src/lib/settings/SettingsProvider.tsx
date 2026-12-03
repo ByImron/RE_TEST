@@ -10,7 +10,6 @@ const DEFAULT_SETTINGS: Settings = {
   // Not fetched by this provider (see below) -- only the Settings page reads
   // the real value, so the app-wide default is enough here.
   sms_provider: "Payom.tj",
-  sms_api_key: null,
   sms_sender_name: null,
   sms_reminder_days: 3,
   sms_payment_template: null,
@@ -51,10 +50,9 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     const supabase = createClient();
     // This provider is mounted for every signed-in user regardless of role
     // (it's what puts the company name/logo in the sidebar and the bank
-    // details on a printed contract), so it deliberately never selects
-    // sms_api_key -- that credential has no reason to sit in every
-    // manager's browser state just from loading the app. The settings page
-    // itself fetches the full row separately, gated to admins only.
+    // details on a printed contract), so it selects only what screens need.
+    // The SMS gateway key is not in this table at all any more: it lives in
+    // crm.settings_secrets (block 090), which only an admin can read.
     const { data, error } = await supabase
       .schema("crm")
       .from("settings")
@@ -67,7 +65,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     } else if (!error) {
       // No row and no error: row-level security shows this person no settings
       // (a buyer who only enters their own expenses is not given the settings
-      // table -- it holds the SMS credential). They still get the company's
+      // table). They still get the company's
       // name, logo and theme, from the same small public function the login
       // page uses.
       const branding = await supabase.schema("crm").rpc("public_branding");
@@ -79,8 +77,9 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       // (no logo in the sidebar, dashes on printed contracts). If the
       // explicit column list is what failed (e.g. this database is missing
       // a column from a not-yet-applied migration), retry with * and strip
-      // the credential client-side -- degraded but correct branding beats
-      // silently blank documents.
+      // the credential client-side (a database without block 090 still has
+      // the SMS key as a settings column) -- degraded but correct branding
+      // beats silently blank documents.
       console.error("settings fetch failed:", error.message);
       const fallback = await supabase.schema("crm").from("settings").select("*").maybeSingle();
       if (fallback.data) {

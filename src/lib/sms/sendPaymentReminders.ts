@@ -2,6 +2,7 @@ import type { ServiceClient } from "@/lib/supabase/serviceClient";
 import { renderContractTemplate } from "@/lib/contracts/renderTemplate";
 import { smsGatewayPhone } from "@/lib/phone";
 import { sendSms } from "@/lib/sms/gateway";
+import { readSmsApiKey } from "@/lib/sms/apiKey";
 
 // The reminder run, in one place, so the nightly cron and the "Отправить
 // сейчас" button in Settings do exactly the same thing -- an admin can prove
@@ -74,7 +75,8 @@ export async function sendPaymentReminders(
   if (!settings?.sms_enabled) {
     return { ok: true, summary: "Рассылка выключена", advanceSent: 0, dueSent: 0, failed: 0, skipped: 0 };
   }
-  if (!settings.sms_api_key || !settings.sms_sender_name) {
+  const apiKey = await readSmsApiKey(supabase);
+  if (!apiKey || !settings.sms_sender_name) {
     return {
       ok: false,
       summary: "Не заданы API-ключ или имя отправителя",
@@ -85,7 +87,6 @@ export async function sendPaymentReminders(
     };
   }
 
-  const apiKey = settings.sms_api_key as string;
   const senderName = settings.sms_sender_name as string;
   const template = (settings.sms_payment_template as string) || DEFAULT_PAYMENT_TEMPLATE;
   const dueTodayTemplate =

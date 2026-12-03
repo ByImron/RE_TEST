@@ -4,7 +4,8 @@ export type Settings = {
   // speaks Payom.tj's request format (see sendPaymentReminders.ts). Renaming
   // this does not change which gateway receives the message.
   sms_provider: string;
-  sms_api_key: string | null;
+  // No sms_api_key here: the gateway key is not part of this row. It lives in
+  // crm.settings_secrets (block 090), readable by admins and the server only.
   sms_sender_name: string | null;
   sms_reminder_days: number;
   sms_payment_template: string | null;

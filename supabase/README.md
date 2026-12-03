@@ -18,11 +18,17 @@ Supabase → **SQL Editor** → откройте [`000_full_setup.sql`](000_full
 ничего: те же строки, те же суммы.
 
 После установки:
-1. **Authentication → Users → Add user** — первый пользователь (Auto Confirm);
-   он автоматически станет админом. Либо сразу войдите готовым аккаунтом из
-   файла: `admin@crm.tj` / `Admin12345` (обязательно смените пароль в Настройках).
-2. **Authentication → Sign In / Providers → Allow new users to sign up → OFF.**
+1. **Authentication → Sign In / Providers → Allow new users to sign up → OFF.**
+2. **Authentication → Users → Add user** — первый пользователь (свой e-mail и
+   пароль, Auto Confirm); он автоматически станет админом. Готового аккаунта
+   файл не создаёт. Если админом нужно сделать другого пользователя:
+   `select crm.promote_to_admin('ваш@email');` в SQL Editor.
 3. Три ключа проекта → Vercel → Environment Variables → Redeploy.
+
+Базы, установленные до блока 090, могли получить админа с известным паролем
+`Admin12345`: проверьте и закройте его разовым скриптом
+[`one_off/2026-12-03_close_default_admin_password.sql`](one_off/2026-12-03_close_default_admin_password.sql)
+(порядок — в DEPLOY.md, «Обновление установки, сделанной до блока 090»).
 
 Остальных сотрудников создаёте в Supabase → Authentication, а роли им даёте
 в самой программе (Настройки → Сотрудники).

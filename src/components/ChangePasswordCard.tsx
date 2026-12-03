@@ -5,8 +5,8 @@ import { createClient } from "@/lib/supabase/client";
 import { useLocale } from "@/lib/i18n/LocaleProvider";
 
 // Lets the signed-in user change their own password from inside the app --
-// so after logging in with the seeded default (Admin12345) they can set a
-// real one without touching Supabase. Just calls auth.updateUser.
+// e.g. a temporary one an admin gave them -- without touching Supabase.
+// Just calls auth.updateUser.
 export function ChangePasswordCard({ bare = false }: { bare?: boolean }) {
   const { t } = useLocale();
   const [pw1, setPw1] = useState("");

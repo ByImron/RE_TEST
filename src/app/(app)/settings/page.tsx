@@ -248,40 +248,41 @@ function SettingsView() {
       });
   }, [role, configured]);
 
-  // Loaded separately from the app-wide SettingsProvider, which deliberately
-  // never fetches sms_api_key (it's mounted for every signed-in user
-  // regardless of role) -- this page is the one place that needs the full
-  // row, and it's only reachable by admins in the first place.
+  // Loaded separately from the app-wide SettingsProvider -- this page is the
+  // one place that needs the full row, and it's only reachable by admins in
+  // the first place. The SMS gateway key is not in that row: it sits in
+  // crm.settings_secrets (block 090), which only an admin can read. A
+  // database without block 090 has no such table and still keeps the key as
+  // a settings column, so that column is the fallback.
   useEffect(() => {
     if (role !== "admin" || !configured) return;
     const supabase = createClient();
-    supabase
-      .schema("crm")
-      .from("settings")
-      .select("*")
-      .maybeSingle()
-      .then(({ data }) => {
-        if (!data) return;
-        const loaded: SettingsInput = {
-          sms_provider: data.sms_provider ?? "Payom.tj",
-          sms_api_key: data.sms_api_key ?? "",
-          sms_sender_name: data.sms_sender_name ?? "",
-          sms_reminder_days: data.sms_reminder_days.toString(),
-          sms_payment_template: data.sms_payment_template ?? "",
-          sms_due_today_template: data.sms_due_today_template ?? "",
-          sms_task_template: data.sms_task_template ?? "",
-          company_name: data.company_name ?? "",
-          company_director: data.company_director ?? "",
-          company_address: data.company_address ?? "",
-          company_city: data.company_city ?? "",
-          company_bank_details: data.company_bank_details ?? "",
-          company_logo_url: data.company_logo_url ?? "",
-          hero_theme: data.hero_theme ?? "atlas",
-          hero_pattern: data.hero_pattern ?? "none",
-        };
-        setValues(loaded);
-        setSaved(loaded);
-      });
+    Promise.all([
+      supabase.schema("crm").from("settings").select("*").maybeSingle(),
+      supabase.schema("crm").from("settings_secrets").select("sms_api_key").maybeSingle(),
+    ]).then(([{ data }, secret]) => {
+      if (!data) return;
+      const apiKey = secret.error ? data.sms_api_key : secret.data?.sms_api_key;
+      const loaded: SettingsInput = {
+        sms_provider: data.sms_provider ?? "Payom.tj",
+        sms_api_key: apiKey ?? "",
+        sms_sender_name: data.sms_sender_name ?? "",
+        sms_reminder_days: data.sms_reminder_days.toString(),
+        sms_payment_template: data.sms_payment_template ?? "",
+        sms_due_today_template: data.sms_due_today_template ?? "",
+        sms_task_template: data.sms_task_template ?? "",
+        company_name: data.company_name ?? "",
+        company_director: data.company_director ?? "",
+        company_address: data.company_address ?? "",
+        company_city: data.company_city ?? "",
+        company_bank_details: data.company_bank_details ?? "",
+        company_logo_url: data.company_logo_url ?? "",
+        hero_theme: data.hero_theme ?? "atlas",
+        hero_pattern: data.hero_pattern ?? "none",
+      };
+      setValues(loaded);
+      setSaved(loaded);
+    });
   }, [role, configured]);
 
   const dirty = useMemo(() => JSON.stringify(values) !== JSON.stringify(saved), [values, saved]);
@@ -301,7 +302,6 @@ function SettingsView() {
       .from("settings")
       .update({
         sms_provider: values.sms_provider || "Payom.tj",
-        sms_api_key: values.sms_api_key || null,
         sms_sender_name: values.sms_sender_name || null,
         sms_reminder_days: values.sms_reminder_days ? Number(values.sms_reminder_days) : 3,
         sms_payment_template: values.sms_payment_template || null,
@@ -325,6 +325,34 @@ function SettingsView() {
     if (!data || data.length === 0) {
       setToast({ message: t.settings.saveBlocked, type: "error" });
       return false;
+    }
+    // The gateway key is written only when it was changed, so a key that
+    // failed to load can never be wiped by saving some other tab.
+    if (values.sms_api_key !== saved.sms_api_key) {
+      const key = values.sms_api_key.trim() || null;
+      let keyRes = await supabase
+        .schema("crm")
+        .from("settings_secrets")
+        .upsert({ id: true, sms_api_key: key })
+        .select("id");
+      // PGRST205 / 42P01: no such table -- block 090 is not applied yet and
+      // the key is still a settings column.
+      if (keyRes.error && ["PGRST205", "42P01"].includes(keyRes.error.code)) {
+        keyRes = await supabase
+          .schema("crm")
+          .from("settings")
+          .update({ sms_api_key: key })
+          .eq("id", true)
+          .select("id");
+      }
+      if (keyRes.error) {
+        setToast({ message: keyRes.error.message, type: "error" });
+        return false;
+      }
+      if (!keyRes.data || keyRes.data.length === 0) {
+        setToast({ message: t.settings.saveBlocked, type: "error" });
+        return false;
+      }
     }
     setSaved(values);
     await refresh();

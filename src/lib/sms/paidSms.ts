@@ -1,6 +1,7 @@
 import type { ServiceClient } from "@/lib/supabase/serviceClient";
 import { smsGatewayPhone } from "@/lib/phone";
 import { sendSms } from "@/lib/sms/gateway";
+import { readSmsApiKey } from "@/lib/sms/apiKey";
 import { PAID_SMS_PRESETS, renderPaidSms } from "@/lib/sms/paidSmsText";
 
 // «Спасибо, получили» -- SMS клиенту через N минут после оплаты (блок 087).
@@ -85,7 +86,7 @@ export async function processPaidSmsQueue(supabase: ServiceClient): Promise<Paid
 
   const { data: settings } = await supabase
     .from("settings")
-    .select("sms_paid_enabled, sms_paid_template, sms_api_key, sms_sender_name, company_name")
+    .select("sms_paid_enabled, sms_paid_template, sms_sender_name, company_name")
     .maybeSingle();
 
   const allIds = rows.map((r) => r.id);
@@ -94,7 +95,8 @@ export async function processPaidSmsQueue(supabase: ServiceClient): Promise<Paid
     run.summary = `SMS после оплаты выключено: пропущено ${run.skipped}`;
     return run;
   }
-  if (!settings.sms_api_key || !settings.sms_sender_name) {
+  const apiKey = await readSmsApiKey(supabase);
+  if (!apiKey || !settings.sms_sender_name) {
     await finish(allIds, "failed", { error: "Не заданы API-ключ или имя отправителя SMS" });
     run.summary = `SMS после оплаты: не заданы API-ключ или имя отправителя (${run.failed})`;
     return run;
@@ -167,7 +169,7 @@ export async function processPaidSmsQueue(supabase: ServiceClient): Promise<Paid
       company: (settings.company_name as string | null) ?? "",
     });
 
-    const res = await sendSms(settings.sms_api_key as string, settings.sms_sender_name as string, phone, text);
+    const res = await sendSms(apiKey, settings.sms_sender_name as string, phone, text);
     if (res.ok) {
       await finish(live.map((r) => r.id), "sent", { phone, message: text });
     } else {

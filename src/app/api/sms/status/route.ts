@@ -5,6 +5,7 @@ import {
   getServiceClient,
   serviceKeyProjectRef,
 } from "@/lib/supabase/serviceClient";
+import { readSmsApiKey } from "@/lib/sms/apiKey";
 
 export const dynamic = "force-dynamic";
 
@@ -52,12 +53,13 @@ export async function GET(request: Request) {
 
   const { data: settings } = await supabase
     .from("settings")
-    .select("sms_enabled, sms_sender_name, sms_api_key, sms_last_run_at, sms_last_result")
+    .select("sms_enabled, sms_sender_name, sms_last_run_at, sms_last_result")
     .maybeSingle();
+  const apiKey = await readSmsApiKey(supabase);
 
   return NextResponse.json({
     enabled: !!settings?.sms_enabled,
-    hasApiKey: !!settings?.sms_api_key,
+    hasApiKey: !!apiKey,
     hasSenderName: !!settings?.sms_sender_name,
     // Without this, Vercel's scheduler cannot authenticate to the cron route
     // and every nightly run is rejected.

@@ -2,10 +2,12 @@
 -- ПОЛНАЯ УСТАНОВКА БАЗЫ ОДНИМ ФАЙЛОМ.
 --
 -- 1) Выполнить этот файл в Supabase SQL Editor (Run).
--- 2) СРАЗУ ГОТОВ ВХОД (никакого создания юзеров вручную):
---        Email:  admin@crm.tj
---        Пароль: Admin12345
---    Войдите на сайт и в Настройках смените пароль.
+-- 2) Готового аккаунта с паролем файл НЕ создаёт (блок 090). Первый
+--    вход: Authentication -> Sign In / Providers -> Allow new users to
+--    sign up -> OFF, затем Authentication -> Users -> Add user (свой
+--    e-mail и свой пароль, Auto Confirm User). Первый пользователь сам
+--    становится админом (блок 027); если нет --
+--        select crm.promote_to_admin('ваш@email');
 -- 3) Остальных сотрудников создаёте в самой программе
 --    (Настройки -> Сотрудники) или в Supabase -> Authentication.
 --
@@ -2063,127 +2065,22 @@ grant execute on function crm.set_user_role(uuid, text) to authenticated;
 -- ############################################################
 
 -- ============================================================
--- 029: готовый аккаунт администратора прямо из SQL.
+-- 029: (убрано в блоке 090) готовый аккаунт администратора.
 --
--- Больше НИКАКОЙ возни с созданием пользователей в дашборде,
--- подтверждением почты и "не тот проект". Выполнили этот файл —
--- сразу есть рабочий вход:
---
---     Email:  admin@crm.tj
---     Пароль: Admin12345
---
--- ПОСЛЕ ПЕРВОГО ВХОДА ОБЯЗАТЕЛЬНО СМЕНИТЕ ПАРОЛЬ в программе:
--- Настройки → «Сменить пароль».
---
--- Заодно, если в базе уже есть аккаунт iammirzozoda@gmail.com,
--- который не пускал, — этот файл чинит его: подтверждает почту и
--- делает админом.
---
--- Файл идемпотентный — можно запускать повторно. ВАЖНО (блок 057):
--- пароль задаётся только при первом создании аккаунта. Если аккаунт уже
--- есть, повторный запуск больше НЕ переписывает его пароль обратно на
--- Admin12345 -- раньше переписывал, из-за чего смена пароля в Настройках
--- выглядела так, будто она "не сохраняется": она сохранялась, но
--- следующий же прогон этого файла (а его просят запускать при каждой
--- новой миграции) тихо возвращал старый пароль. Забыли пароль по-настоящему
--- -- меняйте его как у любого пользователя: Supabase → Authentication →
--- Users → выбрать аккаунт → задать новый пароль.
+-- Здесь раньше создавался админ с паролем, записанным прямо в этом файле,
+-- и при каждом прогоне снова получал роль admin. Файл открытый и
+-- запускается на каждой установке и при каждом обновлении, поэтому этот
+-- пароль знал любой, кто видел репозиторий. Теперь файл не создаёт и не
+-- меняет ни одного аккаунта. Первый админ -- первый пользователь,
+-- созданный в Authentication -> Users (блок 027), или
+-- select crm.promote_to_admin('e-mail') (блок 090). Уже существующие
+-- аккаунты файл не трогает; найти и закрыть старый вход с известным
+-- паролем -- supabase/one_off/2026-12-03_close_default_admin_password.sql.
 -- ============================================================
 
--- crypt() / gen_salt() для хеша пароля.
+-- pgcrypto (crypt/gen_salt) нужен тому разовому скрипту; в Supabase он
+-- уже установлен, строка ничего не меняет.
 create extension if not exists pgcrypto;
-
--- Универсальная процедура: создать аккаунт с паролем, если его нет,
--- либо починить существующий (пароль + подтверждение почты), и в любом
--- случае выдать роль admin.
-create or replace function crm.ensure_admin(p_email text, p_password text)
-returns void
-language plpgsql
-security definer
--- extensions: там в Supabase живут crypt()/gen_salt() из pgcrypto.
-set search_path = auth, crm, public, extensions
-as $$
-declare
-  v_uid uuid;
-begin
-  select id into v_uid from auth.users where email = p_email;
-
-  if v_uid is null then
-    v_uid := gen_random_uuid();
-    -- ВАЖНО: служебные token-поля задаём пустой строкой, а не оставляем
-    -- NULL. Иначе при входе GoTrue (сервис авторизации Supabase) не может
-    -- прочитать строку и падает с "Database error querying schema".
-    insert into auth.users (
-      instance_id, id, aud, role, email, encrypted_password,
-      email_confirmed_at, created_at, updated_at,
-      raw_app_meta_data, raw_user_meta_data,
-      confirmation_token, recovery_token,
-      email_change_token_new, email_change, email_change_token_current,
-      phone_change, phone_change_token, reauthentication_token
-    ) values (
-      '00000000-0000-0000-0000-000000000000', v_uid,
-      'authenticated', 'authenticated', p_email,
-      crypt(p_password, gen_salt('bf')),
-      now(), now(), now(),
-      '{"provider":"email","providers":["email"]}'::jsonb, '{}'::jsonb,
-      '', '', '', '', '', '', '', ''
-    );
-    insert into auth.identities (
-      provider_id, user_id, identity_data, provider, created_at, updated_at
-    ) values (
-      v_uid::text, v_uid,
-      jsonb_build_object('sub', v_uid::text, 'email', p_email),
-      'email', now(), now()
-    );
-  else
-    -- Чиним уже созданный аккаунт: подтверждение почты и те же token-поля,
-    -- если они остались NULL от прежней SQL-вставки. Пароль здесь
-    -- НАМЕРЕННО не трогается (блок 057) -- иначе каждый повторный запуск
-    -- этого файла тихо возвращал бы пароль, честно изменённый через
-    -- Настройки, обратно на Admin12345.
-    update auth.users
-       set email_confirmed_at = coalesce(email_confirmed_at, now()),
-           confirmation_token = coalesce(confirmation_token, ''),
-           recovery_token = coalesce(recovery_token, ''),
-           email_change_token_new = coalesce(email_change_token_new, ''),
-           email_change = coalesce(email_change, ''),
-           email_change_token_current = coalesce(email_change_token_current, ''),
-           phone_change = coalesce(phone_change, ''),
-           phone_change_token = coalesce(phone_change_token, ''),
-           reauthentication_token = coalesce(reauthentication_token, ''),
-           updated_at = now()
-     where id = v_uid;
-    if not exists (
-      select 1 from auth.identities where user_id = v_uid and provider = 'email'
-    ) then
-      insert into auth.identities (
-        provider_id, user_id, identity_data, provider, created_at, updated_at
-      ) values (
-        v_uid::text, v_uid,
-        jsonb_build_object('sub', v_uid::text, 'email', p_email),
-        'email', now(), now()
-      );
-    end if;
-  end if;
-
-  insert into crm.profiles (id, role)
-  values (v_uid, 'admin')
-  on conflict (id) do update set role = 'admin';
-end;
-$$;
-
--- КРИТИЧНО: функция умеет назначать админа, поэтому её нельзя вызывать
--- никому, кроме самой базы. По умолчанию Postgres разрешает EXECUTE всем
--- (PUBLIC) — иначе любой аноним через API сделал бы себя админом. Отзываем.
-revoke all on function crm.ensure_admin(text, text) from public;
-revoke all on function crm.ensure_admin(text, text) from anon;
-revoke all on function crm.ensure_admin(text, text) from authenticated;
-
--- Готовый вход "из коробки".
-select crm.ensure_admin('admin@crm.tj', 'Admin12345');
-
--- Чиним/поднимаем ваш личный аккаунт, если он был заведён раньше.
-select crm.ensure_admin('iammirzozoda@gmail.com', 'Admin12345');
 
 -- ############################################################
 -- ### 030_sales_by_manager.sql
@@ -12255,5 +12152,113 @@ begin
   end if;
 end
 $cron$;
+
+notify pgrst, 'reload schema';
+
+-- ############################################################
+-- ### 090_no_default_admin_sms_key_admin_only.sql
+-- ############################################################
+
+-- ============================================================
+-- 090: безопасность установки.
+--
+-- 1) Первый администратор без пароля в файле. Блок 029 больше не создаёт
+--    аккаунтов; здесь удаляется его функция crm.ensure_admin (создавала
+--    аккаунт с переданным паролем) и появляется crm.promote_to_admin(e-mail):
+--    сделать админом уже созданного пользователя. Запускается только из
+--    SQL Editor (или service_role), не из программы. Существующие аккаунты
+--    этот блок не меняет.
+-- 2) Ключ SMS-шлюза -- только администратору. Раньше он лежал в
+--    crm.settings, а эту строку читают все сотрудники (менеджер, директор,
+--    бухгалтер). Теперь он в crm.settings_secrets: читать и менять может
+--    только админ, серверные маршруты читают его service-ключом. Колонка
+--    crm.settings.sms_api_key переносится сюда один раз и удаляется
+--    (при повторном прогоне колонки уже нет, перенос ничего не делает).
+-- ============================================================
+
+-- ---------- 1. первый администратор ----------
+drop function if exists crm.ensure_admin(text, text);
+
+create or replace function crm.promote_to_admin(p_email text)
+returns text
+language plpgsql
+as $$
+declare
+  v_email text := lower(btrim(coalesce(p_email, '')));
+  v_uid uuid;
+begin
+  if auth.uid() is not null then
+    raise exception 'crm.promote_to_admin запускается только из Supabase SQL Editor';
+  end if;
+  if v_email = '' then
+    raise exception 'Укажите e-mail: select crm.promote_to_admin(''you@company.com'');';
+  end if;
+  select u.id into v_uid from auth.users u where lower(u.email) = v_email;
+  if v_uid is null then
+    raise exception 'Пользователь % не найден. Сначала создайте его: Authentication -> Users -> Add user (свой пароль, Auto Confirm User).', v_email;
+  end if;
+  insert into crm.profiles (id, role)
+  values (v_uid, 'admin')
+  on conflict (id) do update
+    set role = 'admin',
+        sales_level = case when crm.profiles.role is distinct from 'admin'
+                           then null else crm.profiles.sales_level end,
+        finance_level = case when crm.profiles.role is distinct from 'admin'
+                             then null else crm.profiles.finance_level end;
+  return v_email || ' -- администратор';
+end;
+$$;
+
+revoke all on function crm.promote_to_admin(text) from public, anon, authenticated;
+
+-- ---------- 2. ключ SMS-шлюза ----------
+create table if not exists crm.settings_secrets (
+  id boolean primary key default true,
+  sms_api_key text,
+  updated_at timestamptz not null default now(),
+  constraint settings_secrets_singleton check (id)
+);
+
+alter table crm.settings_secrets enable row level security;
+
+drop policy if exists "settings_secrets_select" on crm.settings_secrets;
+create policy "settings_secrets_select" on crm.settings_secrets
+  for select to authenticated using (crm.is_admin());
+drop policy if exists "settings_secrets_insert" on crm.settings_secrets;
+create policy "settings_secrets_insert" on crm.settings_secrets
+  for insert to authenticated with check (crm.is_admin());
+drop policy if exists "settings_secrets_update" on crm.settings_secrets;
+create policy "settings_secrets_update" on crm.settings_secrets
+  for update to authenticated using (crm.is_admin()) with check (crm.is_admin());
+
+-- Ранние блоки выдают anon/authenticated всё на все таблицы схемы; здесь
+-- оставляем только нужное (RLS всё равно пускает лишь админа).
+revoke all on crm.settings_secrets from anon, authenticated;
+grant select, insert, update on crm.settings_secrets to authenticated;
+grant all on crm.settings_secrets to service_role;
+
+drop trigger if exists settings_secrets_set_updated_at on crm.settings_secrets;
+create trigger settings_secrets_set_updated_at
+  before update on crm.settings_secrets
+  for each row execute function crm.set_updated_at();
+
+-- Перенос ключа (один раз: после него колонки в settings нет).
+do $move$
+begin
+  if exists (
+    select 1 from information_schema.columns
+     where table_schema = 'crm' and table_name = 'settings' and column_name = 'sms_api_key'
+  ) then
+    execute $sql$
+      insert into crm.settings_secrets (id, sms_api_key)
+      select true, s.sms_api_key from crm.settings s
+       where s.id and nullif(btrim(s.sms_api_key), '') is not null
+      on conflict (id) do update
+        set sms_api_key = coalesce(crm.settings_secrets.sms_api_key, excluded.sms_api_key)
+    $sql$;
+    alter table crm.settings drop column sms_api_key;
+  end if;
+end
+$move$;
 
 notify pgrst, 'reload schema';

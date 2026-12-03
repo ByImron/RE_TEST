@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { adminErrorMessage, checkAdmin, getServiceClient } from "@/lib/supabase/serviceClient";
 import { smsGatewayPhone } from "@/lib/phone";
 import { sendSms } from "@/lib/sms/gateway";
+import { readSmsApiKey } from "@/lib/sms/apiKey";
 
 export const dynamic = "force-dynamic";
 
@@ -22,7 +23,8 @@ export async function POST(request: Request) {
   if (!admin.ok) return NextResponse.json({ error: adminErrorMessage(admin) }, { status: 403 });
 
   const { data: settings } = await supabase.from("settings").select("*").maybeSingle();
-  if (!settings?.sms_api_key || !settings?.sms_sender_name) {
+  const apiKey = await readSmsApiKey(supabase);
+  if (!apiKey || !settings?.sms_sender_name) {
     return NextResponse.json(
       { error: "Сначала укажите API-ключ и имя отправителя, затем сохраните." },
       { status: 400 }
@@ -39,7 +41,7 @@ export async function POST(request: Request) {
   // "ZAKI CRM" was a leftover product name that means nothing to whoever
   // receives the message.
   const text = `Тест: настройки SMS работают. ${settings.company_name ?? settings.sms_sender_name}`;
-  const sent = await sendSms(settings.sms_api_key, settings.sms_sender_name, phone, text);
+  const sent = await sendSms(apiKey, settings.sms_sender_name, phone, text);
   if (sent.ok) return NextResponse.json({ ok: true });
   return NextResponse.json(
     { error: `Шлюз ответил ошибкой${sent.detail ? `: ${sent.detail}` : ""}` },
