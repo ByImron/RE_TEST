@@ -21,6 +21,7 @@ import { ReconcileCard } from "@/components/finance/ReconcileCard";
 import { Money, toneFor } from "@/components/finance/FinanceParts";
 import { CashflowChart } from "@/components/finance/CashflowChart";
 import { MoneyMap } from "@/components/finance/MoneyMap";
+import { BranchTills } from "@/components/branches/BranchTills";
 import {
   AddEntryGroup,
   FinanceFilter,
@@ -186,6 +187,8 @@ export default function FinanceOverviewPage() {
             flow={flow}
           />
         ))}
+
+      {configured && !setupMissing && <BranchTills version={version} />}
 
       {data && data.by_building.length > 0 && (
         <BuildingTable data={data} linkable={canViewSales} />

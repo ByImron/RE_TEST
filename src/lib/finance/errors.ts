@@ -24,6 +24,8 @@ export function describeFundsError(
       currency?: string;
       available?: number;
       requested?: number;
+      // The branch whose till it is (block 094); absent without branches.
+      branch?: string | null;
     };
     const available = `${nf.format(d.available ?? 0)} ${d.currency ?? ""}`.trim();
     const requested = `${nf.format(d.requested ?? 0)} ${d.currency ?? ""}`.trim();
@@ -35,7 +37,8 @@ export function describeFundsError(
           : d.scope === "personal"
             ? text.errPersonal
             : text.errCompany;
-    return template.replace("{available}", available).replace("{requested}", requested);
+    const sentence = template.replace("{available}", available).replace("{requested}", requested);
+    return d.branch ? `«${d.branch}»: ${sentence}` : sentence;
   } catch {
     return null;
   }

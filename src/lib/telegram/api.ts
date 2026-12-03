@@ -1,9 +1,12 @@
+import { cfg } from "@/lib/serverConfig";
+
 // Telegram Bot API -- только fetch, без библиотек: работает и на Node, и на
-// Cloudflare Workers. Токен бота -- ТОЛЬКО в переменной окружения
-// TELEGRAM_BOT_TOKEN на сервере; в базу, код и браузер он не попадает.
+// Cloudflare Workers. Токен бота -- Настройки -> Подключения (crm.app_secrets,
+// видит только сервер) или переменная TELEGRAM_BOT_TOKEN; в браузер он не
+// попадает.
 
 export function telegramToken(): string | null {
-  const t = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const t = cfg("telegram_bot_token");
   return t ? t : null;
 }
 
@@ -11,7 +14,7 @@ export type TgResult<T> = { ok: true; result: T } | { ok: false; status: number;
 
 export async function tg<T = unknown>(method: string, payload: Record<string, unknown> = {}): Promise<TgResult<T>> {
   const token = telegramToken();
-  if (!token) return { ok: false, status: 0, description: "TELEGRAM_BOT_TOKEN не задан" };
+  if (!token) return { ok: false, status: 0, description: "токен Telegram-бота не задан (Настройки -> Подключения)" };
   try {
     const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
       method: "POST",

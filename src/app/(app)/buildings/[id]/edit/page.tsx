@@ -11,6 +11,7 @@ import { SetupNotice } from "@/components/SetupNotice";
 import { BuildingForm } from "@/components/BuildingForm";
 import { FloorUnitsBuilder } from "@/components/FloorUnitsBuilder";
 import { useRole } from "@/lib/auth/useRole";
+import { useBranches } from "@/lib/branches/useBranches";
 import type { Building, BuildingInput } from "@/lib/buildings/types";
 import { emptyBuildingInput } from "@/lib/buildings/types";
 import type { PropertyObject } from "@/lib/objects/types";
@@ -23,6 +24,7 @@ export default function EditBuildingPage() {
   const params = useParams<{ id: string }>();
   const configured = isSupabaseConfigured();
   const { role, loading: roleLoading } = useRole();
+  const { info: branchInfo } = useBranches(configured && role === "admin");
 
   // Seeded from `configured` rather than set from inside the effect: the
   // flag is a build-time env check, constant for the whole session, so the
@@ -69,6 +71,7 @@ export default function EditBuildingPage() {
             facade_url: b.facade_url ?? "",
             plan_url: b.plan_url ?? "",
             construction_status: b.construction_status ?? "in_progress",
+            branch_id: b.branch_id ?? "",
           });
         }
       });
@@ -120,6 +123,8 @@ export default function EditBuildingPage() {
         facade_url: values.facade_url || null,
         plan_url: values.plan_url || null,
         construction_status: values.construction_status,
+        // Only on a database that has branches (block 094).
+        ...(building && "branch_id" in building ? { branch_id: values.branch_id || null } : {}),
       })
       .eq("id", params.id);
 
@@ -276,6 +281,7 @@ export default function EditBuildingPage() {
             onDelete={handleDelete}
             hideFloorsCount
             hideUnitsPerFloor
+            branches={building && "branch_id" in building ? branchInfo?.branches : undefined}
           >
             {/* Saving only re-prices when the rate changed. This applies
                 whatever rate is saved right now, to everything unsold -- the

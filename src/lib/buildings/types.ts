@@ -13,6 +13,8 @@ export type Building = {
   facade_url: string | null;
   plan_url: string | null;
   construction_status: ConstructionStatus;
+  // Block 094; absent on an older database.
+  branch_id?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -26,6 +28,8 @@ export type BuildingInput = {
   facade_url: string;
   plan_url: string;
   construction_status: ConstructionStatus;
+  // "" = no branch.
+  branch_id: string;
 };
 
 export const emptyBuildingInput: BuildingInput = {
@@ -37,6 +41,7 @@ export const emptyBuildingInput: BuildingInput = {
   facade_url: "",
   plan_url: "",
   construction_status: "in_progress",
+  branch_id: "",
 };
 
 export type BuildingUnit = {

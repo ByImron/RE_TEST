@@ -74,10 +74,26 @@ export async function PATCH(request: Request) {
   const admin = await checkAdmin(supabase, request);
   if (!admin.ok) return NextResponse.json({ error: adminErrorMessage(admin) }, { status: 403 });
 
-  const { userId, role } = (await request.json()) as {
+  const { userId, role, action } = (await request.json()) as {
     userId: string;
     role: "admin" | "manager" | "director" | "accountant" | "procurement";
+    action?: "reset-mfa";
   };
+
+  // «Сбросить 2FA»: the employee lost the phone with the code app. Every
+  // factor is removed; on the next sign-in they connect the app again (or,
+  // if their role does not require it, simply sign in with the password).
+  if (action === "reset-mfa") {
+    if (!userId) return NextResponse.json({ error: "userId is required" }, { status: 400 });
+    const { data: factors, error: listError } = await supabase.auth.admin.mfa.listFactors({ userId });
+    if (listError) return NextResponse.json({ error: listError.message }, { status: 500 });
+    for (const factor of factors?.factors ?? []) {
+      const { error } = await supabase.auth.admin.mfa.deleteFactor({ id: factor.id, userId });
+      if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    }
+    return NextResponse.json({ ok: true, removed: factors?.factors?.length ?? 0 });
+  }
+
   if (!userId || !["admin", "manager", "director", "accountant", "procurement"].includes(role)) {
     return NextResponse.json({ error: "Invalid userId/role" }, { status: 400 });
   }

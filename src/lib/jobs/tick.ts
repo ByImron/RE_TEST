@@ -3,12 +3,17 @@ import { processPaidSmsQueue } from "@/lib/sms/paidSms";
 import { companyNow, sendBackupStatus, sendReports } from "@/lib/telegram/send";
 import { telegramToken } from "@/lib/telegram/api";
 import { describeRun, runBackup } from "@/lib/backup/run";
+import { recordRun, sendPaymentReminders } from "@/lib/sms/sendPaymentReminders";
+import { sendTaskReminders } from "@/lib/sms/sendTaskReminders";
 
-// Один вызов планировщика (раз в 5 минут, см. блок 089 и DEPLOY.md):
+// Один вызов планировщика (раз в 5 минут, блоки 089/092, кнопка «Включить
+// фоновые задачи» в Настройки -> Подключения):
 //   1. SMS «спасибо за оплату», которые созрели;
-//   2. утренний отчёт в Telegram -- после tg_morning_time;
-//   3. итоги дня -- после tg_evening_time;
-//   4. ночной бэкап -- после backup_time.
+//   2. SMS-напоминания о платежах и задачах -- раз в день после 10:00
+//      (если рассылка включена; раньше -- только Vercel Cron);
+//   3. утренний отчёт в Telegram -- после tg_morning_time;
+//   4. итоги дня -- после tg_evening_time;
+//   5. ночной бэкап -- после backup_time.
 // Время -- по часовому поясу компании (Настройки). Каждая задача делается
 // не больше раза в день (crm.job_claim), даже если вызовы пришли
 // одновременно. Пропущенный запуск догоняется, но не бесконечно: отчёт --
@@ -25,7 +30,12 @@ export function dueNow(now: string, at: string, windowMinutes: number): boolean 
   return diff >= 0 && diff <= windowMinutes;
 }
 
+// Ежедневные напоминания: в 10:00 по времени компании (как прежний Vercel
+// Cron «0 5 * * *» UTC для Душанбе).
+const REMINDERS_AT = "10:00";
+
 type Settings = {
+  sms_enabled: boolean | null;
   tg_morning_time: string | null;
   tg_evening_time: string | null;
   backup_enabled: boolean | null;
@@ -65,9 +75,19 @@ export async function runTick(supabase: ServiceClient): Promise<TickResult> {
 
   const { data } = await supabase
     .from("settings")
-    .select("tg_morning_time, tg_evening_time, backup_enabled, backup_time")
+    .select("tg_morning_time, tg_evening_time, backup_enabled, backup_time, sms_enabled")
     .maybeSingle();
   const s = (data ?? {}) as Settings;
+
+  if (s.sms_enabled && dueNow(now.time, REMINDERS_AT, 12 * 60)) {
+    const r = await once(supabase, "sms_reminders", now.today, async () => {
+      const pay = await sendPaymentReminders(supabase);
+      await recordRun(supabase, pay);
+      const tasks = await sendTaskReminders(supabase);
+      return { ok: pay.ok && tasks.ok, summary: [pay.summary, tasks.summary].filter(Boolean).join("; ") };
+    });
+    if (r) steps.push(r);
+  }
 
   if (telegramToken()) {
     for (const kind of ["morning", "evening"] as const) {

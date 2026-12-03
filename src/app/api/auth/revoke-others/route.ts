@@ -14,7 +14,8 @@ export async function POST(request: Request) {
   const service = getServiceClient();
   if (!service) return NextResponse.json({ ok: false, reason: "no-service-key" });
 
-  const user = await requireUser(service, request);
+  // Runs right after the password, before the two-factor code.
+  const user = await requireUser(service, request, { allowWithoutCode: true });
   if (!user) return NextResponse.json({ ok: false, reason: "not-signed-in" }, { status: 401 });
 
   const { data: settings, error: settingsError } = await service

@@ -63,7 +63,7 @@ export async function sendReports(
   kind: ReportKind,
   opts: { onlyChat?: number; today?: string } = {}
 ): Promise<SendRun> {
-  if (!telegramToken()) return { sent: 0, failed: 0, summary: "Telegram: TELEGRAM_BOT_TOKEN не задан" };
+  if (!telegramToken()) return { sent: 0, failed: 0, summary: "Telegram: токен бота не задан (Настройки -> Подключения)" };
   const today = opts.today ?? (await companyNow(supabase)).today;
   let list = await targets(supabase, opts.onlyChat != null ? "any" : kind);
   if (opts.onlyChat != null) list = list.filter((x) => Number(x.chat_id) === opts.onlyChat);

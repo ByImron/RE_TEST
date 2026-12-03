@@ -3,6 +3,7 @@ import { getServiceClient } from "@/lib/supabase/serviceClient";
 import { safeEqual, sendTelegram, telegramWebhookSecret } from "@/lib/telegram/api";
 import { BOT_TEXT, linkedText, type TgLang } from "@/lib/telegram/report";
 import { sendReports } from "@/lib/telegram/send";
+import { loadServerConfig } from "@/lib/serverConfig";
 
 export const dynamic = "force-dynamic";
 
@@ -28,13 +29,15 @@ type Update = {
 const ok = () => NextResponse.json({ ok: true });
 
 export async function POST(request: Request) {
+  const supabase = getServiceClient();
+  if (!supabase) return ok();
+  // the bot token (and so the webhook secret) may be saved on the site
+  await loadServerConfig(supabase);
   const expected = await telegramWebhookSecret();
   const got = request.headers.get("x-telegram-bot-api-secret-token") ?? "";
   if (!expected || !safeEqual(got, expected)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
-  const supabase = getServiceClient();
-  if (!supabase) return ok();
 
   const update = (await request.json().catch(() => null)) as Update | null;
   if (!update) return ok();

@@ -88,6 +88,14 @@ async function load() {
     const roleOnly = await supabase.schema("crm").from("profiles").select("role").eq("id", user.id).maybeSingle();
     profile = roleOnly.data as ProfileRow | null;
   }
+  // First sign-in to a fresh install: while the CRM has no administrator at
+  // all, the person who signs in to the SITE becomes it (crm.claim_first_admin,
+  // block 092). Everyone else is added by that administrator in Settings. Once
+  // an admin exists this answers "false" and changes nothing.
+  if (!profile?.role) {
+    const claimed = await supabase.schema("crm").rpc("claim_first_admin");
+    if (!claimed.error && claimed.data === true) profile = { role: "admin", sales_level: null, finance_level: null };
+  }
   // Only an explicit, recognised role grants access. No profile row (or an
   // unknown value) means "none" -- the app is blocked for them until an
   // admin assigns a role. Never silently fall back to "manager".

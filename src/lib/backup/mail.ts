@@ -1,12 +1,15 @@
 import nodemailer from "nodemailer";
 import { ImapFlow } from "imapflow";
+import { cfg, smtpConfigured, smtpSettings } from "@/lib/serverConfig";
+
+export { smtpConfigured };
 
 // Письмо с бэкапом и уборка старых писем.
 //
-// Отправка -- тот же SMTP, что у писем клиентам (SMTP_HOST/USER/PASS/FROM).
-// Уборка -- по IMAP в ящике, КУДА приходят бэкапы: IMAP_HOST/PORT/USER/PASS,
-// по умолчанию те же логин и пароль, что у SMTP (письма самому себе), а
-// хост выводится из SMTP_HOST (smtp.gmail.com -> imap.gmail.com).
+// Отправка -- тот же SMTP, что у писем клиентам (Настройки -> Подключения ->
+// Почта; или переменные SMTP_*). Уборка -- по IMAP в ящике, КУДА приходят
+// бэкапы: по умолчанию те же логин и пароль, что у SMTP (письма самому себе),
+// а хост выводится из SMTP-сервера (smtp.gmail.com -> imap.gmail.com).
 // Удаляются только письма с меткой [CRM-BACKUP] в начале темы и старше
 // срока хранения; в Gmail и почтах с «Корзиной» -- переносом в корзину.
 
@@ -15,16 +18,12 @@ export const BACKUP_SUBJECT_TAG = "[CRM-BACKUP]";
 // Gmail режет вложения больше 25 МБ (после base64 файл растёт на треть).
 export const MAX_ATTACHMENT_BYTES = 18 * 1024 * 1024;
 
-export function smtpConfigured(): boolean {
-  return !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
-}
-
 function imapConfig() {
-  const smtpHost = process.env.SMTP_HOST ?? "";
-  const host = process.env.IMAP_HOST?.trim() || (/^smtp\./i.test(smtpHost) ? smtpHost.replace(/^smtp\./i, "imap.") : "");
-  const user = process.env.IMAP_USER?.trim() || process.env.SMTP_USER?.trim() || "";
-  const pass = process.env.IMAP_PASS || process.env.SMTP_PASS || "";
-  const port = Number(process.env.IMAP_PORT) || 993;
+  const smtpHost = cfg("smtp_host");
+  const host = cfg("imap_host") || (/^smtp\./i.test(smtpHost) ? smtpHost.replace(/^smtp\./i, "imap.") : "");
+  const user = cfg("imap_user") || cfg("smtp_user");
+  const pass = cfg("imap_pass") || cfg("smtp_pass");
+  const port = Number(cfg("imap_port")) || 993;
   return host && user && pass ? { host, user, pass, port } : null;
 }
 
@@ -41,14 +40,14 @@ export async function sendBackupMail(opts: {
   downloadUrl?: string;
   summary: string;
 }): Promise<void> {
-  const port = Number(process.env.SMTP_PORT) || 465;
+  const smtp = smtpSettings();
   const transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port,
-    secure: port === 465,
-    auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+    host: smtp.host,
+    port: smtp.port,
+    secure: smtp.secure,
+    auth: { user: smtp.user, pass: smtp.pass },
   });
-  const from = process.env.SMTP_FROM || process.env.SMTP_USER || "";
+  const from = smtp.from;
   const [y, m, d] = opts.day.split("-");
   const company = opts.company?.trim() || "CRM";
   const attach = !opts.downloadUrl;
@@ -59,7 +58,7 @@ export async function sendBackupMail(opts: {
     attach
       ? `Файл ${opts.fileName} во вложении.`
       : `Файл больше лимита почты. Скачать (ссылка действует 7 дней): ${opts.downloadUrl}`,
-    "Архив зашифрован (AES-256). Открыть: 7-Zip, WinRAR или архиватор Windows -- пароль = BACKUP_PASSWORD из настроек сервера (в письме его нет).",
+    "Архив зашифрован (AES-256). Открыть: 7-Zip, WinRAR или архиватор Windows -- пароль = пароль бэкапа из Настройки -> Подключения (в письме его нет).",
     "Восстановить: CRM -> Настройки -> Данные -> Восстановление из файла.",
     "",
     "Письма с бэкапами старше срока хранения удаляются автоматически.",
@@ -95,13 +94,13 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
 
 /** Удаляет письма-бэкапы старше keepDays дней. Возвращает, сколько убрано. */
 export async function cleanupBackupMail(keepDays: number): Promise<number> {
-  const cfg = imapConfig();
-  if (!cfg) throw new Error("IMAP не настроен (IMAP_HOST или SMTP_HOST вида smtp.*, логин и пароль)");
+  const imap = imapConfig();
+  if (!imap) throw new Error("IMAP не настроен (Настройки -> Подключения -> Почта: сервер IMAP или SMTP вида smtp.*, логин и пароль)");
   const client = new ImapFlow({
-    host: cfg.host,
-    port: cfg.port,
-    secure: cfg.port === 993,
-    auth: { user: cfg.user, pass: cfg.pass },
+    host: imap.host,
+    port: imap.port,
+    secure: imap.port === 993,
+    auth: { user: imap.user, pass: imap.pass },
     logger: false,
   });
   const work = async () => {

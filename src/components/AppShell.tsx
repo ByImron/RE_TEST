@@ -14,7 +14,10 @@ import { QuickSearch } from "@/components/QuickSearch";
 import { InstallPrompt } from "@/components/InstallPrompt";
 import { PinLock } from "@/components/PinLock";
 import { SessionGuard } from "@/components/SessionGuard";
+import { MfaScreen, useMfaGate } from "@/components/security/MfaGate";
+import { ShieldIcon } from "@/components/icons";
 import { ThemeToggle } from "@/components/ThemeToggle";
+import { BranchSwitcher } from "@/components/branches/BranchSwitcher";
 import { applyHeroTheme } from "@/components/HeroThemeSwitcher";
 import type { Locale } from "@/lib/i18n/dictionaries";
 
@@ -73,7 +76,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   // Role AND e-mail come from the same shared snapshot -- the shell used to
   // fire its own auth.getUser() on top of useRole()'s, for the one string it
   // prints in the sidebar footer.
-  const { role, access, loading: roleLoading, email: userEmail } = useAuth();
+  const { role, access, loading: roleLoading, email: userEmail, userId } = useAuth();
+  // Two-factor sign-in: until the code is entered (when it is needed) the app
+  // shows only the code screen -- and the database answers "no access".
+  const mfa = useMfaGate(userId, !roleLoading && role !== "none");
   // Settings (company data, staff accounts, audit log) is admin territory --
   // the pages themselves refuse non-admins, but showing the menu item just
   // leads staff to an "access denied" dead end. RLS stays the real lock.
@@ -169,6 +175,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     );
   }
 
+  if (!roleLoading && mfa.state !== "ok") {
+    if (mfa.state === "checking") {
+      return <div className="flex h-dvh w-full items-center justify-center text-sm text-[var(--ink-5)]">{t.common.loading}</div>;
+    }
+    return <MfaScreen state={mfa.state} factorId={mfa.factorId} />;
+  }
+
   return (
     // h-dvh (not h-screen/100vh) + overflow-hidden pins the shell to the
     // viewport: the sidebar and header never move, only <main> scrolls.
@@ -252,7 +265,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           })}
         </nav>
         <div className="relative mt-auto flex flex-col gap-2 border-t border-white/10 px-3 py-4">
-          {userEmail && <span className="truncate px-3 text-xs text-white/40">{userEmail}</span>}
+          {userEmail && (
+            <Link
+              href="/security"
+              title={t.security.pageTitle}
+              className="flex items-center gap-1.5 truncate rounded-lg px-3 py-1 text-xs text-white/50 transition-colors hover:bg-white/10 hover:text-white [&_svg]:h-3.5 [&_svg]:w-3.5"
+            >
+              <ShieldIcon />
+              <span className="truncate">{userEmail}</span>
+            </Link>
+          )}
           <button
             onClick={handleLogout}
             className="group flex items-center gap-2 rounded-lg px-3 py-2 text-left text-sm font-medium text-white/75 transition-all hover:bg-white/10 hover:text-rose-200 active:scale-[0.97]"
@@ -296,6 +318,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </span>
           </Link>
           <div className="flex shrink-0 items-center gap-2">
+            <BranchSwitcher />
             {canSales && <QuickSearch />}
             <div className="flex items-center gap-1 rounded-full border border-[var(--border-c)] p-1 text-sm">
               {(["ru", "tj"] as Locale[]).map((l) => (
@@ -313,6 +336,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               ))}
             </div>
             <ThemeToggle />
+            <Link
+              href="/security"
+              title={t.security.pageTitle}
+              aria-label={t.security.pageTitle}
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-[var(--border-c)] text-[var(--ink-4)] transition-colors hover:bg-[var(--hover-c)] sm:hidden [&_svg]:h-4 [&_svg]:w-4"
+            >
+              <ShieldIcon />
+            </Link>
           </div>
         </header>
 

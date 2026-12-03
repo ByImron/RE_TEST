@@ -1,6 +1,8 @@
-import { createClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 import { sendPaymentReminders, recordRun } from "@/lib/sms/sendPaymentReminders";
+import { getServiceClient, missingServiceEnv } from "@/lib/supabase/serviceClient";
+import { cronSecrets, loadServerConfig } from "@/lib/serverConfig";
+import { safeEqual } from "@/lib/telegram/api";
 
 export const dynamic = "force-dynamic";
 
@@ -18,18 +20,17 @@ export async function GET(request: Request) {
   // invocations when that variable exists in the project, so with it unset
   // every nightly run got a 401 and nothing was ever sent. /api/sms/status
   // now reports this state so it is visible in Settings instead of silent.
-  const cronSecret = process.env.CRON_SECRET;
-  const auth = request.headers.get("authorization");
-  if (!cronSecret || auth !== `Bearer ${cronSecret}`) {
+  // The same run also happens once a day from /api/cron/tick, so the button
+  // «Включить фоновые задачи» is enough on any hosting; Vercel Cron may still
+  // call this. Twice a day sends nothing twice (each installment has its own
+  // sent-marker).
+  const supabase = getServiceClient();
+  if (!supabase) return NextResponse.json({ error: missingServiceEnv() }, { status: 500 });
+  await loadServerConfig(supabase);
+  const auth = request.headers.get("authorization") ?? "";
+  if (!cronSecrets().some((secret) => safeEqual(auth, `Bearer ${secret}`))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
-
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!supabaseUrl || !serviceRoleKey) {
-    return NextResponse.json({ error: "Supabase not configured" }, { status: 500 });
-  }
-  const supabase = createClient(supabaseUrl, serviceRoleKey, { db: { schema: "crm" } });
 
   const run = await sendPaymentReminders(supabase);
   await recordRun(supabase, run);

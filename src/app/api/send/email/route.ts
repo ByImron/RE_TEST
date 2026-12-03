@@ -8,6 +8,7 @@ import {
   requireUser,
 } from "@/lib/send/contractData";
 import { getUserScopedClient } from "@/lib/supabase/serviceClient";
+import { loadServerConfig, smtpConfigured, smtpSettings } from "@/lib/serverConfig";
 
 export const dynamic = "force-dynamic";
 
@@ -52,13 +53,15 @@ export async function POST(request: Request) {
   // Email is sent via the company's own SMTP (e.g. Gmail) when configured,
   // so documents go out from the company address the admin set up. Resend
   // stays as a fallback if SMTP isn't set.
-  const smtpHost = process.env.SMTP_HOST;
+  await loadServerConfig(supabase);
+  const smtp = smtpSettings();
+  const smtpHost = smtpConfigured() ? smtp.host : "";
   const apiKey = process.env.RESEND_API_KEY;
   if (!smtpHost && !apiKey) {
     return NextResponse.json(
       {
         error:
-          "Отправка email не настроена: задайте SMTP_HOST/SMTP_USER/SMTP_PASS (почта компании) на Vercel и сделайте Redeploy.",
+          "Отправка email не настроена: Настройки -> Подключения -> Почта (сервер SMTP, логин и пароль почты компании).",
       },
       { status: 500 }
     );
@@ -117,13 +120,13 @@ export async function POST(request: Request) {
 
   // Preferred: company SMTP (Gmail etc.). Same credentials as Supabase SMTP.
   if (smtpHost) {
-    const fromAddress = process.env.SMTP_FROM || process.env.SMTP_USER || "";
+    const fromAddress = smtp.from;
     try {
       const transporter = nodemailer.createTransport({
         host: smtpHost,
-        port: Number(process.env.SMTP_PORT) || 465,
-        secure: (Number(process.env.SMTP_PORT) || 465) === 465,
-        auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+        port: smtp.port,
+        secure: smtp.secure,
+        auth: { user: smtp.user, pass: smtp.pass },
       });
       await transporter.sendMail({
         from: `${companyName} <${fromAddress}>`,

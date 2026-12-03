@@ -15,6 +15,10 @@ import { HERO_THEMES, HERO_PATTERNS } from "@/components/HeroThemeSwitcher";
 import { useSettings } from "@/lib/settings/SettingsProvider";
 import { useRole } from "@/lib/auth/useRole";
 import { ChangePasswordCard } from "@/components/ChangePasswordCard";
+import { TwoFactorPolicy } from "@/components/security/TwoFactorPolicy";
+import { TwoFactorCard } from "@/components/security/TwoFactorCard";
+import { ServerSettings } from "@/components/settings/ServerSettings";
+import { BranchesCard } from "@/components/branches/BranchesCard";
 import {
   ArrowUpRightIcon,
   BuildingIcon,
@@ -59,8 +63,8 @@ const PAYMENT_SMS_PLACEHOLDERS = [
 
 const TASK_SMS_PLACEHOLDERS = ["assignee", "title", "due_date"];
 
-type TabId = "company" | "appearance" | "menu" | "sms" | "telegram" | "finance" | "access" | "data";
-const TAB_IDS: TabId[] = ["company", "appearance", "menu", "sms", "telegram", "finance", "access", "data"];
+type TabId = "company" | "appearance" | "menu" | "sms" | "telegram" | "finance" | "access" | "server" | "data";
+const TAB_IDS: TabId[] = ["company", "appearance", "menu", "sms", "telegram", "finance", "access", "server", "data"];
 
 const EMPTY: SettingsInput = {
   sms_provider: "",
@@ -420,6 +424,7 @@ function SettingsView() {
     { id: "telegram", label: t.settings.tabs.telegram, hint: t.settings.tabs.telegramHint, icon: <ArrowUpRightIcon /> },
     { id: "finance", label: t.settings.tabs.finance, hint: t.settings.tabs.financeHint, icon: <WalletIcon /> },
     { id: "access", label: t.settings.tabs.access, hint: t.settings.tabs.accessHint, icon: <ShieldIcon /> },
+    { id: "server", label: t.server.tab, hint: t.server.tabHint, icon: <MailIcon /> },
     { id: "data", label: t.settings.tabs.data, hint: t.settings.tabs.dataHint, icon: <DocumentIcon /> },
   ];
 
@@ -495,6 +500,11 @@ function SettingsView() {
                   />
                 </Field>
               </SettingsCard>
+              {configured && (
+                <SettingsCard title={t.branches.title} hint={t.branches.hint} icon={<BuildingIcon />}>
+                  <BranchesCard onMessage={(text, ok) => setToast({ message: text, type: ok ? "success" : "error" })} />
+                </SettingsCard>
+              )}
               <LetterheadPreview
                 logo={values.company_logo_url}
                 name={values.company_name}
@@ -774,11 +784,26 @@ function SettingsView() {
                 ))}
               </div>
               {configured && (
+                <SettingsCard title={t.security.policyTitle} hint={t.security.policyHint} icon={<ShieldIcon />}>
+                  <TwoFactorPolicy onMessage={(text, ok) => setToast({ message: text, type: ok ? "success" : "error" })} />
+                </SettingsCard>
+              )}
+              {configured && (
+                <SettingsCard title={t.security.cardTitle} hint={t.security.cardHint} icon={<ShieldIcon />}>
+                  <TwoFactorCard onMessage={(text, ok) => setToast({ message: text, type: ok ? "success" : "error" })} />
+                </SettingsCard>
+              )}
+              {configured && (
                 <SettingsCard title={t.password.title} hint={t.password.hint} icon={<ShieldIcon />}>
                   <ChangePasswordCard bare />
                 </SettingsCard>
               )}
             </>
+          )}
+
+          {/* ------------------------------------------------ server */}
+          {tab === "server" && (
+            <ServerSettings onMessage={(text, ok) => setToast({ message: text, type: ok ? "success" : "error" })} />
           )}
 
           {/* ------------------------------------------------ data */}

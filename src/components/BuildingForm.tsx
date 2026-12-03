@@ -3,6 +3,7 @@
 import { useLocale } from "@/lib/i18n/LocaleProvider";
 import { FileUploadField } from "@/components/FileUploadField";
 import { CONSTRUCTION_STATUSES, type BuildingInput } from "@/lib/buildings/types";
+import type { Branch } from "@/lib/branches/useBranches";
 
 const FIELD_CLASS =
   "h-10 w-full rounded-lg border border-[var(--field-border)] bg-[var(--field-bg)] px-3 text-sm text-[var(--ink-1)] transition-colors focus:border-[var(--field-focus-border)] focus:outline-none focus:ring-2 focus:ring-[var(--field-focus-ring)]";
@@ -15,6 +16,8 @@ export function BuildingForm({
   onDelete,
   hideUnitsPerFloor,
   hideFloorsCount,
+  branches,
+  branchLocked,
   children,
 }: {
   values: BuildingInput;
@@ -24,6 +27,10 @@ export function BuildingForm({
   onDelete?: () => void;
   hideUnitsPerFloor?: boolean;
   hideFloorsCount?: boolean;
+  // Shown only when the company has branches (block 094).
+  branches?: Branch[];
+  // A branch is chosen in the header: a new building goes there.
+  branchLocked?: boolean;
   children?: React.ReactNode;
 }) {
   const { t } = useLocale();
@@ -57,6 +64,26 @@ export function BuildingForm({
           className={FIELD_CLASS}
         />
       </label>
+
+      {branches && branches.length > 0 && (
+        <label className="flex flex-col gap-1 text-sm">
+          <span className="font-medium text-[var(--ink-2)]">{t.branches.field}</span>
+          <select
+            value={values.branch_id}
+            disabled={branchLocked}
+            onChange={(e) => update("branch_id", e.target.value)}
+            className={FIELD_CLASS}
+          >
+            <option value="">{t.branches.none}</option>
+            {branches.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.name}
+              </option>
+            ))}
+          </select>
+          <span className="text-xs text-[var(--ink-5)]">{t.branches.buildingHint}</span>
+        </label>
+      )}
 
       <label className="flex flex-col gap-1 text-sm">
         <span className="font-medium text-[var(--ink-2)]">

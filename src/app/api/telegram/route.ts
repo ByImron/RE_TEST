@@ -9,6 +9,7 @@ import {
 import { sendTelegram, telegramToken, telegramWebhookSecret, tg } from "@/lib/telegram/api";
 import { BOT_TEXT } from "@/lib/telegram/report";
 import { sendReports } from "@/lib/telegram/send";
+import { loadServerConfig } from "@/lib/serverConfig";
 
 export const dynamic = "force-dynamic";
 
@@ -41,6 +42,7 @@ export async function POST(request: Request) {
   const admin = await checkAdmin(supabase, request);
   if (!admin.ok) return NextResponse.json({ error: adminErrorMessage(admin) }, { status: 403 });
   const body = ((await request.json().catch(() => ({}))) ?? {}) as Body;
+  await loadServerConfig(supabase);
   const hasToken = !!telegramToken();
 
   if (body.action === "status") {

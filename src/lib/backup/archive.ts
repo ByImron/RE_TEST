@@ -8,12 +8,13 @@ import {
   ZipWriter,
 } from "@zip.js/zip.js";
 import type { ServiceClient } from "@/lib/supabase/serviceClient";
+import { cfg } from "@/lib/serverConfig";
 
 // Бэкап = ZIP с шифрованием AES-256 (стандарт WinZip AES: открывается
 // 7-Zip, WinRAR, архиватором Windows 11 и т.п. по паролю):
 //   meta.json           -- когда, чья база, сколько строк, сотрудники (id + почта)
 //   tables/<имя>.json   -- все строки таблицы как есть
-// Пароль -- только переменная окружения BACKUP_PASSWORD на сервере: в письмо,
+// Пароль -- Настройки -> Подключения (или BACKUP_PASSWORD на сервере): в письмо,
 // базу и браузер он не попадает. Без него бэкап не делается совсем -- архив
 // с паспортными данными клиентов без шифрования в почту не уйдёт.
 
@@ -56,10 +57,10 @@ export class BackupError extends Error {
 }
 
 export function backupPassword(override?: string | null): string {
-  const p = (override ?? "").trim() || process.env.BACKUP_PASSWORD?.trim() || "";
+  const p = (override ?? "").trim() || cfg("backup_password");
   if (!p) {
     throw new BackupError(
-      "Не задан пароль архива: переменная окружения BACKUP_PASSWORD на сервере. Без шифрования бэкап с данными клиентов не делается.",
+      "Не задан пароль архива: Настройки -> Подключения -> Пароль бэкапа. Без шифрования бэкап с данными клиентов не делается.",
       "no_password"
     );
   }
@@ -159,7 +160,7 @@ export async function decryptBackup(bytes: Uint8Array, password: string): Promis
       } catch (err) {
         const msg = err instanceof Error ? err.message : "";
         if (/password/i.test(msg)) {
-          throw new BackupError("Неверный пароль архива (BACKUP_PASSWORD этой установки не подходит к файлу)", "bad_password");
+          throw new BackupError("Неверный пароль архива (пароль бэкапа этой установки не подходит к файлу)", "bad_password");
         }
         throw new BackupError(`Файл повреждён: ${msg}`, "bad_file");
       }

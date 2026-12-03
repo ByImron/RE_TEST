@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { adminErrorMessage, checkAdmin, getServiceClient, missingServiceEnv } from "@/lib/supabase/serviceClient";
 import { BackupError } from "@/lib/backup/archive";
 import { imapConfigured, smtpConfigured } from "@/lib/backup/mail";
+import { cfg, cronSecrets, loadServerConfig } from "@/lib/serverConfig";
 import { describeRun, previewRestore, restoreBackup, runBackup } from "@/lib/backup/run";
 import { isBackupPath, listBackups, signedBackupUrl } from "@/lib/backup/storage";
 import { RESTORE_WORDS } from "@/lib/backup/constants";
@@ -35,6 +36,7 @@ export async function POST(request: Request) {
   const admin = await checkAdmin(supabase, request);
   if (!admin.ok) return NextResponse.json({ error: adminErrorMessage(admin) }, { status: 403 });
   const body = ((await request.json().catch(() => ({}))) ?? {}) as Body;
+  await loadServerConfig(supabase);
 
   try {
     switch (body.action) {
@@ -45,10 +47,10 @@ export async function POST(request: Request) {
         ]);
         const job = (name: string) => (jobs ?? []).find((j) => j.job === name) ?? null;
         return NextResponse.json({
-          hasPassword: !!process.env.BACKUP_PASSWORD?.trim(),
+          hasPassword: !!cfg("backup_password"),
           smtp: smtpConfigured(),
           imap: imapConfigured(),
-          cronSecret: !!process.env.CRON_SECRET,
+          cronSecret: cronSecrets().length > 0,
           lastBackup: job("backup"),
           tick: job("tick"),
           files,

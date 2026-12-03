@@ -6,6 +6,7 @@ import {
   serviceKeyProjectRef,
 } from "@/lib/supabase/serviceClient";
 import { readSmsApiKey } from "@/lib/sms/apiKey";
+import { cronSecrets, loadServerConfig } from "@/lib/serverConfig";
 
 export const dynamic = "force-dynamic";
 
@@ -56,14 +57,15 @@ export async function GET(request: Request) {
     .select("sms_enabled, sms_sender_name, sms_last_run_at, sms_last_result")
     .maybeSingle();
   const apiKey = await readSmsApiKey(supabase);
+  await loadServerConfig(supabase);
 
   return NextResponse.json({
     enabled: !!settings?.sms_enabled,
     hasApiKey: !!apiKey,
     hasSenderName: !!settings?.sms_sender_name,
-    // Without this, Vercel's scheduler cannot authenticate to the cron route
-    // and every nightly run is rejected.
-    hasCronSecret: !!process.env.CRON_SECRET,
+    // Background tasks switched on (Settings -> Подключения), or the old
+    // CRON_SECRET for Vercel Cron: without either nothing runs at night.
+    hasCronSecret: cronSecrets().length > 0,
     // null when it cannot be told (the newer sb_secret_… keys carry no ref).
     projectRefMismatch: (() => {
       const refs = serviceKeyProjectRef();

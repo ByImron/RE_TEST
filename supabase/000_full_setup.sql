@@ -2,14 +2,14 @@
 -- ПОЛНАЯ УСТАНОВКА БАЗЫ ОДНИМ ФАЙЛОМ.
 --
 -- 1) Выполнить этот файл в Supabase SQL Editor (Run).
--- 2) Готового аккаунта с паролем файл НЕ создаёт (блок 090). Первый
---    вход: Authentication -> Sign In / Providers -> Allow new users to
---    sign up -> OFF, затем Authentication -> Users -> Add user (свой
---    e-mail и свой пароль, Auto Confirm User), затем здесь же:
---        select crm.promote_to_admin('ваш@email');
---    Автоматически админом никто не становится (блок 091).
--- 3) Остальных сотрудников создаёте в самой программе
---    (Настройки -> Сотрудники) или в Supabase -> Authentication.
+-- 2) Supabase -> Authentication -> Users -> Add user (свой e-mail и
+--    пароль, Auto Confirm User). Войдите этим аккаунтом на сайт: первый,
+--    кто войдёт, станет администратором (блок 092). Затем Authentication ->
+--    Sign In / Providers -> Allow new users to sign up -> OFF.
+-- 3) Остальное -- на сайте: сотрудники (Настройки -> Сотрудники), почта,
+--    Telegram, бэкап и фоновые задачи (Настройки -> Подключения), вход по
+--    коду (Настройки -> Доступ), филиалы (Настройки -> Компания).
+-- При обновлении программы этот файл выполняется ещё раз -- данные целы.
 --
 -- Файл генерируется из отдельных миграций; не редактируйте его
 -- вручную -- правки делаются в исходных файлах.
@@ -12236,3 +12236,1568 @@ notify pgrst, 'reload schema';
 
 drop trigger if exists trg_first_user_is_admin on auth.users;
 drop function if exists crm.grant_admin_to_first_user();
+
+notify pgrst, 'reload schema';
+
+-- ############################################################
+-- ### 092_first_admin_and_server_settings.sql
+-- ############################################################
+
+-- ============================================================
+-- 092: ВСЁ НАСТРАИВАЕТСЯ НА САЙТЕ.
+--
+-- 1) ПЕРВЫЙ ВХОД = АДМИН. Пока в CRM нет ни одного админа, человек, который
+--    ВОШЁЛ НА САЙТ CRM, становится админом (программа сама вызывает
+--    crm.claim_first_admin() после входа). Остальных сотрудников админ
+--    заводит на сайте: Настройки -> Доступ -> Сотрудники. Пользователи
+--    другой программы общего проекта Supabase, которые на сайт CRM не
+--    входили, роли не получают (в отличие от удалённого блока 027).
+-- 2) crm.app_secrets -- ключи и пароли сервера, которые админ вводит на сайте
+--    (Настройки -> Подключения): почта, Telegram-бот, пароль бэкапа, адрес
+--    сайта и секрет планировщика. Таблица закрыта для всех, кроме сервера
+--    (service_role), в бэкап не входит. Переменные окружения работают как
+--    раньше -- значение с сайта важнее.
+-- 3) ФОНОВЫЕ ЗАДАЧИ без Vault и без ручных секретов: кнопка «Включить»
+--    вызывает crm.scheduler_enable(адрес сайта) -- она запоминает адрес,
+--    придумывает секрет и ставит задание pg_cron. crm.cron_tick_request()
+--    берёт адрес и секрет отсюда (Vault -- запасной путь для старых
+--    установок).
+--
+-- Идемпотентно. Новые функции -- без set search_path, имена полные.
+-- ============================================================
+
+-- ---------- 1. первый вход на сайт = админ ----------
+create or replace function crm.claim_first_admin()
+returns boolean
+language plpgsql
+security definer
+as $$
+declare
+  v_uid uuid := auth.uid();
+begin
+  if v_uid is null then
+    return false;
+  end if;
+  -- два первых входа одновременно: второй ждёт и видит, что админ уже есть
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('crm.claim_first_admin'));
+  if exists (select 1 from crm.profiles p where p.role = 'admin') then
+    return false;
+  end if;
+  insert into crm.profiles (id, role) values (v_uid, 'admin')
+  on conflict (id) do update set role = 'admin', sales_level = null, finance_level = null;
+  return true;
+end;
+$$;
+
+revoke all on function crm.claim_first_admin() from public, anon;
+grant execute on function crm.claim_first_admin() to authenticated;
+
+-- ---------- 2. ключи сервера ----------
+create table if not exists crm.app_secrets (
+  name text primary key,
+  value text not null,
+  updated_at timestamptz not null default now()
+);
+
+alter table crm.app_secrets enable row level security;
+-- политик нет: браузер (anon/authenticated) не видит и не пишет ничего
+revoke all on crm.app_secrets from public, anon, authenticated;
+grant all on crm.app_secrets to service_role;
+
+-- В бэкап не входит: адрес сайта и секрет планировщика -- свои у каждой
+-- установки, а пароли незачем возить в архиве.
+create or replace function crm.backup_excluded()
+returns text[]
+language sql
+immutable
+as $$
+  select array['backup_stage', 'notification_queue', 'job_runs', 'telegram_link_codes',
+               'user_sessions', 'finance_monthly', 'app_secrets']::text[];
+$$;
+
+-- ---------- 3. фоновые задачи ----------
+create or replace function crm.cron_tick_request()
+returns void
+language plpgsql
+security definer
+as $$
+declare
+  v_url text;
+  v_secret text;
+begin
+  select s.value into v_url from crm.app_secrets s where s.name = 'app_url';
+  select s.value into v_secret from crm.app_secrets s where s.name = 'cron_secret';
+  if coalesce(v_url, '') = '' or coalesce(v_secret, '') = '' then
+    -- старые установки: адрес и CRON_SECRET положены в Vault руками
+    begin
+      execute 'select decrypted_secret from vault.decrypted_secrets where name = $1' into v_url using 'crm_app_url';
+      execute 'select decrypted_secret from vault.decrypted_secrets where name = $1' into v_secret using 'crm_cron_secret';
+    exception when others then
+      return;
+    end;
+  end if;
+  if coalesce(v_url, '') = '' or coalesce(v_secret, '') = '' then
+    return;
+  end if;
+  execute 'select net.http_post(url := $1, body := $2, headers := $3, timeout_milliseconds := 300000)'
+    using pg_catalog.rtrim(v_url, '/') || '/api/cron/tick',
+          '{}'::jsonb,
+          jsonb_build_object('Authorization', 'Bearer ' || v_secret, 'Content-Type', 'application/json');
+end;
+$$;
+
+revoke all on function crm.cron_tick_request() from public, anon, authenticated;
+
+-- Кнопка «Включить фоновые задачи» (сервер, от имени админа): запомнить адрес
+-- сайта, придумать секрет (один раз), поставить задание раз в 5 минут.
+create or replace function crm.scheduler_enable(p_url text)
+returns jsonb
+language plpgsql
+security definer
+as $$
+declare
+  v_url text := pg_catalog.rtrim(pg_catalog.btrim(coalesce(p_url, '')), '/');
+  v_error text;
+begin
+  if v_url !~* '^https?://[^/[:space:]]+$' then
+    raise exception 'Неверный адрес сайта: %', p_url;
+  end if;
+  insert into crm.app_secrets (name, value) values ('app_url', v_url)
+  on conflict (name) do update set value = excluded.value, updated_at = now();
+  insert into crm.app_secrets (name, value)
+  values ('cron_secret', pg_catalog.replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''))
+  on conflict (name) do nothing;
+  begin
+    create extension if not exists pg_net with schema extensions;
+    create extension if not exists pg_cron;
+    execute $sql$select cron.schedule('crm-tick', '*/5 * * * *', 'select crm.cron_tick_request()')$sql$;
+  exception when others then
+    v_error := sqlerrm;
+  end;
+  return crm.scheduler_status() || jsonb_build_object('error', v_error);
+end;
+$$;
+
+-- Что видит админ: стоит ли задание, какой адрес, есть ли секрет.
+create or replace function crm.scheduler_status()
+returns jsonb
+language plpgsql
+security definer
+as $$
+declare
+  v_job boolean;
+  v_vault boolean := false;
+begin
+  begin
+    execute 'select exists (select 1 from cron.job where jobname = $1 and active)' into v_job using 'crm-tick';
+  exception when others then
+    v_job := null; -- pg_cron не включён
+  end;
+  begin
+    execute 'select count(*) = 2 from vault.decrypted_secrets where name = any ($1) and coalesce(decrypted_secret, '''') <> '''''
+      into v_vault using array['crm_app_url', 'crm_cron_secret'];
+  exception when others then
+    v_vault := false;
+  end;
+  return jsonb_build_object(
+    'job', v_job,
+    'url', (select s.value from crm.app_secrets s where s.name = 'app_url'),
+    'has_secret', exists (select 1 from crm.app_secrets s where s.name = 'cron_secret'),
+    'vault', v_vault
+  );
+end;
+$$;
+
+revoke all on function crm.scheduler_enable(text) from public, anon, authenticated;
+revoke all on function crm.scheduler_status() from public, anon, authenticated;
+grant execute on function crm.scheduler_enable(text) to service_role;
+grant execute on function crm.scheduler_status() to service_role;
+
+notify pgrst, 'reload schema';
+
+-- ############################################################
+-- ### 093_two_factor.sql
+-- ############################################################
+
+-- ============================================================
+-- 093: ДВУХФАКТОРНЫЙ ВХОД (код из приложения на телефоне: Google
+--      Authenticator, Microsoft Authenticator и т.п.; Supabase MFA TOTP).
+--
+-- КОМУ ОБЯЗАТЕЛЕН -- ролям из settings.mfa_required_roles (по умолчанию
+-- админ, директор, бухгалтер; админ меняет список в Настройки -> Доступ).
+-- Остальные включают по желанию (Настройки -> Доступ / свой профиль).
+-- Кто включил -- дальше входит только с кодом, даже если роль не обязательная.
+--
+-- ЗАМОК В БАЗЕ, НЕ ТОЛЬКО В ЭКРАНЕ. crm.mfa_ok() -- «вход подтверждён кодом
+-- или код этому человеку не нужен». Базовые проверки прав (is_admin, my_role,
+-- my_sales_level, my_finance_level, my_building_scope) без неё отвечают «нет
+-- прав»: через них проходят все политики RLS, поэтому с одним паролем (без
+-- кода) не прочитать и не изменить ничего -- ни через сайт, ни напрямую через
+-- API. Свою строку профиля человек видит всегда -- чтобы экран знал, что
+-- спросить код.
+--
+-- Потерял телефон -- другой админ: Настройки -> Сотрудники -> «Сбросить 2FA».
+-- Единственный админ -- Supabase -> Authentication -> Users -> пользователь ->
+-- удалить фактор MFA.
+--
+-- Заодно: загрузка, замена и удаление файлов в бакете crm-media -- только
+-- сотрудникам, которые что-то ведут (раньше -- любому вошедшему, даже без
+-- роли).
+--
+-- Идемпотентно. Новые функции -- без set search_path, имена полные.
+-- ============================================================
+
+alter table crm.settings
+  add column if not exists mfa_required_roles text[] not null
+  default array['admin', 'director', 'accountant']::text[];
+
+-- Нужна ли роль этого человека подтверждение кодом.
+create or replace function crm.mfa_required()
+returns boolean
+language sql
+stable
+security definer
+as $$
+  select coalesce((
+    select p.role = any (s.mfa_required_roles)
+    from crm.profiles p cross join crm.settings s
+    where p.id = auth.uid() and s.id
+  ), false);
+$$;
+
+-- crm.mfa_ok(): с кодом (aal2) -- да; без кода -- только если у человека нет
+-- подтверждённого фактора и его роль код не требует. Если таблица факторов
+-- Supabase недоступна (очень старый проект), проверяется только роль.
+do $mfa$
+begin
+  perform 1 from auth.mfa_factors limit 1;
+  execute $f$
+    create or replace function crm.mfa_ok()
+    returns boolean
+    language sql
+    stable
+    security definer
+    as $body$
+      select coalesce(auth.jwt() ->> 'aal', '') = 'aal2'
+        or (
+          not exists (
+            select 1 from auth.mfa_factors f
+            where f.user_id = auth.uid() and f.status::text = 'verified'
+          )
+          and not crm.mfa_required()
+        );
+    $body$
+  $f$;
+exception when undefined_table or insufficient_privilege or invalid_schema_name then
+  raise notice '2FA: таблица auth.mfa_factors недоступна (%), проверяется только роль', sqlerrm;
+  execute $f$
+    create or replace function crm.mfa_ok()
+    returns boolean
+    language sql
+    stable
+    security definer
+    as $body$
+      select coalesce(auth.jwt() ->> 'aal', '') = 'aal2' or not crm.mfa_required();
+    $body$
+  $f$;
+end
+$mfa$;
+
+grant execute on function crm.mfa_required() to authenticated;
+grant execute on function crm.mfa_ok() to authenticated;
+
+-- Для экрана входа: нужен ли код и подтверждён ли вход.
+create or replace function crm.my_mfa_status()
+returns jsonb
+language sql
+stable
+security definer
+as $$
+  select jsonb_build_object('ok', crm.mfa_ok(), 'required', crm.mfa_required());
+$$;
+
+grant execute on function crm.my_mfa_status() to authenticated;
+
+-- ---------- базовые проверки прав: без подтверждённого входа -- «нет прав» ----------
+create or replace function crm.is_admin()
+returns boolean
+language sql
+security definer
+set search_path = crm, public
+stable
+as $$
+  select coalesce((select role from crm.profiles where id = auth.uid()) = 'admin', false)
+     and crm.mfa_ok();
+$$;
+
+create or replace function crm.my_role()
+returns text
+language sql
+security definer
+set search_path = crm, public
+stable
+as $$
+  select case when crm.mfa_ok()
+    then coalesce((select role from crm.profiles where id = auth.uid()), 'none')
+    else 'none' end;
+$$;
+
+create or replace function crm.my_sales_level()
+returns text
+language sql
+security definer
+set search_path = crm, public
+stable
+as $$
+  select case when not crm.mfa_ok() then 'none' else coalesce(
+    (select case p.role
+        when 'admin' then 'write'
+        else coalesce(
+          p.sales_level,
+          case p.role when 'manager' then 'write' when 'director' then 'read' else 'none' end
+        )
+      end
+     from crm.profiles p where p.id = auth.uid()),
+    'none') end;
+$$;
+
+create or replace function crm.my_finance_level()
+returns text
+language sql
+security definer
+set search_path = crm, public
+stable
+as $$
+  select case when not crm.mfa_ok() then 'none' else coalesce(
+    (select case p.role
+        when 'admin' then 'write'
+        else coalesce(
+          p.finance_level,
+          case p.role when 'accountant' then 'write' when 'director' then 'read' when 'procurement' then 'own' else 'none' end
+        )
+      end
+     from crm.profiles p where p.id = auth.uid()),
+    'none') end;
+$$;
+
+create or replace function crm.my_building_scope()
+returns text
+language sql
+security definer
+set search_path = crm, public
+stable
+as $$
+  select case when not crm.mfa_ok() then 'none' else coalesce(
+    (select case
+        when p.role = 'admin' then 'all'
+        when p.role in ('director', 'accountant') then
+          case when crm.has_role() or crm.can_view_finance() then 'all' else 'none' end
+        else 'assigned'
+      end
+     from crm.profiles p where p.id = auth.uid()),
+    'none') end;
+$$;
+
+-- ---------- файлы crm-media: писать -- только тем, кто что-то ведёт ----------
+drop policy if exists "Authenticated upload crm-media" on storage.objects;
+create policy "Authenticated upload crm-media" on storage.objects
+  for insert to authenticated
+  with check (bucket_id = 'crm-media' and (crm.can_write() or crm.can_manage_finance() or crm.is_finance_own()));
+drop policy if exists "Authenticated update crm-media" on storage.objects;
+create policy "Authenticated update crm-media" on storage.objects
+  for update to authenticated
+  using (bucket_id = 'crm-media' and (crm.can_write() or crm.can_manage_finance() or crm.is_finance_own()));
+drop policy if exists "Authenticated delete crm-media" on storage.objects;
+create policy "Authenticated delete crm-media" on storage.objects
+  for delete to authenticated
+  using (bucket_id = 'crm-media' and (crm.can_write() or crm.can_manage_finance() or crm.is_finance_own()));
+
+notify pgrst, 'reload schema';
+
+-- ### 094_branches.sql
+-- Филиалы (отделения компании). Пока филиалов нет -- всё как раньше: одна
+-- касса, каждый видит то, что даёт его роль.
+--
+-- * Филиалы заводятся в Настройки -> Компания. У ЖК филиал выбирается в его
+--   карточке, у сотрудника -- в Настройки -> Сотрудники.
+-- * Сотрудник филиала (любая роль, кроме админа и директора) видит только
+--   свой филиал: его ЖК, квартиры, договоры, платежи, клиентов и финансы.
+--   Менеджеру филиала открыты все ЖК филиала -- назначать их поштучно не
+--   нужно (поштучное назначение по-прежнему работает внутри филиала).
+-- * Админ и директор видят всё. В шапке сайта они выбирают «Все филиалы»
+--   или один филиал (profiles.view_branch_id) -- и все экраны и отчёты
+--   показывают только его. Сотрудник без филиала тоже может так сузить вид.
+-- * Касса у каждого филиала своя. Приход и расход по ЖК -- в кассу филиала
+--   этого ЖК; расход из подотчёта -- в кассу филиала того, кто тратит; запись
+--   без ЖК -- в кассу выбранного филиала (при «Все филиалы» -- в общую кассу
+--   без филиала). «Расход больше, чем есть в кассе» считается по кассе
+--   филиала.
+
+create table if not exists crm.branches (
+  id uuid primary key default gen_random_uuid(),
+  name text not null check (btrim(name) <> ''),
+  created_at timestamptz not null default now()
+);
+create unique index if not exists branches_name_uidx on crm.branches (lower(btrim(name)));
+alter table crm.branches enable row level security;
+revoke all on crm.branches from public, anon;
+grant select, insert, update, delete on crm.branches to authenticated;
+grant all on crm.branches to service_role;
+
+alter table crm.buildings add column if not exists branch_id uuid references crm.branches(id) on delete set null;
+alter table crm.clients add column if not exists branch_id uuid references crm.branches(id) on delete set null;
+alter table crm.finance_entries add column if not exists branch_id uuid references crm.branches(id) on delete restrict;
+alter table crm.finance_advances add column if not exists branch_id uuid references crm.branches(id) on delete restrict;
+-- У сотрудника -- без внешнего ключа: восстановление бэкапа возвращает
+-- сотрудников, которых в бэкапе нет, как были; удалить филиал с людьми
+-- нельзя (триггер ниже).
+alter table crm.profiles add column if not exists branch_id uuid;
+alter table crm.profiles add column if not exists view_branch_id uuid;
+
+create index if not exists buildings_branch_idx on crm.buildings (branch_id);
+create index if not exists clients_branch_idx on crm.clients (branch_id);
+create index if not exists finance_entries_branch_idx on crm.finance_entries (branch_id);
+create index if not exists finance_advances_branch_idx on crm.finance_advances (branch_id);
+
+-- ---------- чей филиал ----------
+-- Филиал, за которым сотрудник закреплён (у админа и директора -- нет).
+create or replace function crm.my_fixed_branch()
+returns uuid
+language sql
+stable
+security definer
+as $$
+  select p.branch_id from crm.profiles p
+  where p.id = auth.uid() and p.role not in ('admin', 'director');
+$$;
+
+-- Филиал, который сейчас на экране: закреплённый, иначе выбранный в шапке.
+-- null -- все филиалы.
+create or replace function crm.my_branch()
+returns uuid
+language sql
+stable
+security definer
+as $$
+  select case when p.role in ('admin', 'director') then p.view_branch_id
+              else coalesce(p.branch_id, p.view_branch_id) end
+  from crm.profiles p where p.id = auth.uid();
+$$;
+
+-- ЖК, которые видит сотрудник: null -- все, иначе список (может быть пустым).
+create or replace function crm.my_building_ids()
+returns uuid[]
+language plpgsql
+stable
+security definer
+as $$
+declare
+  v_scope text := crm.my_building_scope();
+  v_branch uuid;
+  v_fixed uuid;
+begin
+  if v_scope = 'none' then
+    return '{}'::uuid[];
+  end if;
+  v_branch := crm.my_branch();
+  if v_scope = 'all' and v_branch is null then
+    return null;
+  end if;
+  v_fixed := crm.my_fixed_branch();
+  return coalesce(array(
+    select b.id from crm.buildings b
+    where (v_branch is null or b.branch_id = v_branch)
+      and (v_scope = 'all'
+           or (v_fixed is not null and b.branch_id = v_fixed)
+           or exists (select 1 from crm.manager_buildings mb
+                      where mb.user_id = auth.uid() and mb.building_id = b.id))
+  ), '{}'::uuid[]);
+end;
+$$;
+
+revoke all on function crm.my_fixed_branch() from public, anon;
+revoke all on function crm.my_branch() from public, anon;
+revoke all on function crm.my_building_ids() from public, anon;
+grant execute on function crm.my_fixed_branch() to authenticated, service_role;
+grant execute on function crm.my_branch() to authenticated, service_role;
+grant execute on function crm.my_building_ids() to authenticated, service_role;
+
+create or replace function crm.can_view_building(p_building_id uuid)
+returns boolean
+language plpgsql
+stable
+security definer
+set search_path = crm, public
+as $$
+declare
+  v_ids uuid[] := crm.my_building_ids();
+begin
+  return v_ids is null or coalesce(p_building_id = any (v_ids), false);
+end;
+$$;
+
+-- ---------- список филиалов ----------
+drop policy if exists branches_select on crm.branches;
+create policy branches_select on crm.branches
+  for select to authenticated
+  using (crm.my_role() <> 'none');
+drop policy if exists branches_write on crm.branches;
+create policy branches_write on crm.branches
+  for all to authenticated
+  using (crm.is_admin())
+  with check (crm.is_admin());
+
+-- Филиал с сотрудниками не удаляется: иначе они молча увидят всю компанию.
+create or replace function crm.branches_before_delete()
+returns trigger
+language plpgsql
+security definer
+as $$
+begin
+  if exists (select 1 from crm.profiles p where p.branch_id = old.id) then
+    raise exception using
+      errcode = 'P0001',
+      message = 'В филиале есть сотрудники: сначала переведите их в другой филиал',
+      hint = 'branch_has_staff';
+  end if;
+  if exists (select 1 from crm.finance_entries e where e.branch_id = old.id)
+     or exists (select 1 from crm.finance_advances a where a.branch_id = old.id) then
+    raise exception using
+      errcode = 'P0001',
+      message = 'У филиала есть записи в кассе: такой филиал удалить нельзя',
+      hint = 'branch_has_money';
+  end if;
+  update crm.profiles set view_branch_id = null where view_branch_id = old.id;
+  return old;
+end;
+$$;
+revoke all on function crm.branches_before_delete() from public, anon, authenticated;
+drop trigger if exists branches_before_delete on crm.branches;
+create trigger branches_before_delete
+  before delete on crm.branches
+  for each row execute function crm.branches_before_delete();
+
+-- ---------- ЖК, квартиры, договоры, платежи ----------
+drop policy if exists buildings_select on crm.buildings;
+create policy buildings_select on crm.buildings
+  for select to authenticated
+  using (
+    crm.can_view_building(id)
+    or (crm.can_view_finance()
+        and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch())))
+  );
+
+drop policy if exists objects_select on crm.objects;
+create policy objects_select on crm.objects
+  for select to authenticated
+  using (
+    (select crm.has_role())
+    and (building_id is null
+         or (select crm.my_building_ids()) is null
+         or building_id = any ((select crm.my_building_ids())::uuid[]))
+  );
+
+drop policy if exists contracts_select on crm.contracts;
+create policy contracts_select on crm.contracts
+  for select to authenticated
+  using (
+    (select crm.has_role())
+    and exists (
+      select 1 from crm.objects o
+      where o.id = contracts.object_id
+        and (o.building_id is null
+             or (select crm.my_building_ids()) is null
+             or o.building_id = any ((select crm.my_building_ids())::uuid[]))
+    )
+  );
+
+drop policy if exists contract_payments_select on crm.contract_payments;
+create policy contract_payments_select on crm.contract_payments
+  for select to authenticated
+  using (
+    (select crm.has_role())
+    and exists (
+      select 1 from crm.contracts c
+      join crm.objects o on o.id = c.object_id
+      where c.id = contract_payments.contract_id
+        and (o.building_id is null
+             or (select crm.my_building_ids()) is null
+             or o.building_id = any ((select crm.my_building_ids())::uuid[]))
+    )
+  );
+
+-- ---------- клиенты ----------
+-- Новый клиент -- в филиале того, кто его завёл. Клиент без филиала (все
+-- прежние) виден всем, как раньше; клиент другого филиала -- только если
+-- у него есть договор по видимому ЖК.
+create or replace function crm.clients_branch()
+returns trigger
+language plpgsql
+security definer
+as $$
+begin
+  if tg_op = 'INSERT' then
+    new.branch_id := coalesce(crm.my_branch(), new.branch_id);
+  elsif crm.my_fixed_branch() is not null then
+    new.branch_id := old.branch_id;
+  end if;
+  return new;
+end;
+$$;
+revoke all on function crm.clients_branch() from public, anon, authenticated;
+drop trigger if exists clients_z_branch on crm.clients;
+create trigger clients_z_branch
+  before insert or update on crm.clients
+  for each row execute function crm.clients_branch();
+
+drop policy if exists clients_select on crm.clients;
+create policy clients_select on crm.clients
+  for select to authenticated
+  using (
+    (select crm.has_role())
+    and ((select crm.my_branch()) is null
+         or branch_id is null
+         or branch_id = (select crm.my_branch())
+         or exists (select 1 from crm.contracts c where c.client_id = clients.id))
+  );
+
+-- ---------- финансы: отметка филиала ----------
+-- Имя с «z_»: после finance_entries_y_paid_from (нужна отметка «из
+-- подотчёта») и до finance_entries_zz_guard (замок смотрит на кассу филиала).
+create or replace function crm.finance_entries_branch()
+returns trigger
+language plpgsql
+security definer
+as $$
+declare
+  v_branch uuid;
+  v_found boolean := false;
+begin
+  if new.paid_from = 'personal' and new.created_by is not null then
+    select p.branch_id into v_branch from crm.profiles p where p.id = new.created_by;
+    v_found := v_branch is not null;
+  end if;
+  if not v_found and new.building_id is not null then
+    select b.branch_id into v_branch from crm.buildings b where b.id = new.building_id;
+    v_found := true;
+  end if;
+  if not v_found then
+    v_branch := crm.my_branch();
+    v_found := v_branch is not null;
+  end if;
+  if v_found then
+    new.branch_id := v_branch;
+  end if;
+  return new;
+end;
+$$;
+revoke all on function crm.finance_entries_branch() from public, anon, authenticated;
+drop trigger if exists finance_entries_z_branch on crm.finance_entries;
+create trigger finance_entries_z_branch
+  before insert or update on crm.finance_entries
+  for each row execute function crm.finance_entries_branch();
+
+-- Выдача под отчёт -- из кассы филиала получателя (если он закреплён за
+-- филиалом), иначе -- из кассы выбранного филиала. Потом не меняется.
+create or replace function crm.finance_advances_branch()
+returns trigger
+language plpgsql
+security definer
+as $$
+begin
+  if tg_op = 'UPDATE' then
+    new.branch_id := old.branch_id;
+    return new;
+  end if;
+  new.branch_id := coalesce(
+    (select p.branch_id from crm.profiles p where p.id = new.person_id),
+    crm.my_branch(),
+    new.branch_id
+  );
+  return new;
+end;
+$$;
+revoke all on function crm.finance_advances_branch() from public, anon, authenticated;
+drop trigger if exists finance_advances_z_branch on crm.finance_advances;
+create trigger finance_advances_z_branch
+  before insert or update on crm.finance_advances
+  for each row execute function crm.finance_advances_branch();
+
+-- ЖК переехал в другой филиал -- его приходы и расходы переезжают с ним.
+create or replace function crm.buildings_branch_moved()
+returns trigger
+language plpgsql
+security definer
+as $$
+declare
+  v_audit text := current_setting('crm.audit_off', true);
+begin
+  if new.branch_id is distinct from old.branch_id then
+    perform set_config('crm.audit_off', 'on', true);
+    perform set_config('crm.branch_move', 'on', true);
+    update crm.finance_entries e set branch_id = new.branch_id where e.building_id = new.id;
+    perform set_config('crm.branch_move', 'off', true);
+    perform set_config('crm.audit_off', coalesce(nullif(v_audit, ''), 'off'), true);
+  end if;
+  return null;
+end;
+$$;
+revoke all on function crm.buildings_branch_moved() from public, anon, authenticated;
+drop trigger if exists buildings_branch_moved on crm.buildings;
+create trigger buildings_branch_moved
+  after update of branch_id on crm.buildings
+  for each row execute function crm.buildings_branch_moved();
+
+-- ---------- финансы: кто что видит и правит ----------
+drop policy if exists finance_entries_select on crm.finance_entries;
+create policy finance_entries_select on crm.finance_entries
+  for select to authenticated
+  using (
+    ((select crm.can_view_finance())
+     and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch())))
+    or ((select crm.is_finance_own()) and created_by = (select auth.uid()))
+  );
+drop policy if exists finance_entries_insert on crm.finance_entries;
+create policy finance_entries_insert on crm.finance_entries
+  for insert to authenticated
+  with check (
+    contract_payment_id is null
+    and (((select crm.can_manage_finance())
+          and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch())))
+         or ((select crm.is_finance_own()) and kind = 'expense' and created_by = (select auth.uid())))
+  );
+drop policy if exists finance_entries_update on crm.finance_entries;
+create policy finance_entries_update on crm.finance_entries
+  for update to authenticated
+  using (
+    contract_payment_id is null
+    and (((select crm.can_manage_finance())
+          and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch())))
+         or ((select crm.is_finance_own()) and created_by = (select auth.uid())
+             and entered_on = crm.finance_today()))
+  )
+  with check (
+    contract_payment_id is null
+    and (((select crm.can_manage_finance())
+          and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch())))
+         or ((select crm.is_finance_own()) and kind = 'expense' and created_by = (select auth.uid())))
+  );
+drop policy if exists finance_entries_delete on crm.finance_entries;
+create policy finance_entries_delete on crm.finance_entries
+  for delete to authenticated
+  using (
+    contract_payment_id is null
+    and (((select crm.can_manage_finance())
+          and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch())))
+         or ((select crm.is_finance_own()) and created_by = (select auth.uid())
+             and entered_on = crm.finance_today()))
+  );
+
+drop policy if exists finance_advances_select on crm.finance_advances;
+create policy finance_advances_select on crm.finance_advances
+  for select to authenticated
+  using (
+    ((select crm.can_view_finance())
+     and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch())))
+    or ((select crm.is_finance_own()) and person_id = (select auth.uid()))
+  );
+drop policy if exists finance_advances_insert on crm.finance_advances;
+create policy finance_advances_insert on crm.finance_advances
+  for insert to authenticated
+  with check (
+    (select crm.can_manage_finance())
+    and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch()))
+  );
+drop policy if exists finance_advances_update on crm.finance_advances;
+create policy finance_advances_update on crm.finance_advances
+  for update to authenticated
+  using (
+    (select crm.can_manage_finance())
+    and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch()))
+  )
+  with check (
+    (select crm.can_manage_finance())
+    and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch()))
+  );
+drop policy if exists finance_advances_delete on crm.finance_advances;
+create policy finance_advances_delete on crm.finance_advances
+  for delete to authenticated
+  using (
+    (select crm.can_manage_finance())
+    and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch()))
+  );
+
+-- Помесячная сводка -- общая на всю компанию: при выбранном филиале её не
+-- видно, отчёты считают по записям филиала (ниже).
+drop policy if exists finance_monthly_select on crm.finance_monthly;
+create policy finance_monthly_select on crm.finance_monthly
+  for select to authenticated
+  using ((select crm.can_view_finance()) and (select crm.my_branch()) is null);
+
+-- ---------- касса филиала ----------
+-- p_branch = null -- касса без филиала (общая).
+create or replace function crm.finance_branch_on_hand(p_branch uuid, p_currency crm.currency)
+returns numeric
+language sql
+volatile
+security definer
+as $$
+  select coalesce(sum(greatest(h.issued - coalesce(s.spent, 0), 0)), 0)
+  from (
+    select a.person_id, sum(a.amount) as issued
+    from crm.finance_advances a
+    where a.currency = p_currency and a.branch_id is not distinct from p_branch
+    group by a.person_id
+  ) h
+  left join (
+    select e.created_by as person_id, sum(e.amount) as spent
+    from crm.finance_entries e
+    where e.paid_from = 'personal' and e.currency = p_currency
+      and e.branch_id is not distinct from p_branch
+    group by e.created_by
+  ) s on s.person_id = h.person_id;
+$$;
+
+create or replace function crm.finance_branch_cash(p_branch uuid, p_currency crm.currency)
+returns numeric
+language sql
+volatile
+security definer
+as $$
+  select
+    coalesce((
+      select coalesce(sum(e.amount) filter (where e.kind = 'income'), 0)
+           - coalesce(sum(e.amount) filter (where e.kind = 'expense'), 0)
+      from crm.finance_entries e
+      where e.currency = p_currency and e.branch_id is not distinct from p_branch
+    ), 0)
+    - crm.finance_branch_on_hand(p_branch, p_currency);
+$$;
+
+revoke all on function crm.finance_branch_on_hand(uuid, crm.currency) from public, anon, authenticated;
+revoke all on function crm.finance_branch_cash(uuid, crm.currency) from public, anon, authenticated;
+
+create or replace function crm.finance_branch_label(p_branch uuid)
+returns text
+language sql
+stable
+security definer
+as $$
+  select b.name from crm.branches b where b.id = p_branch;
+$$;
+revoke all on function crm.finance_branch_label(uuid) from public, anon, authenticated;
+
+-- ---------- замки: касса филиала ----------
+create or replace function crm.finance_entries_guard()
+returns trigger
+language plpgsql
+security definer
+as $$
+declare
+  v_need numeric;
+  v_have numeric;
+  v_personal boolean;
+  v_label text;
+begin
+  if auth.uid() is null then
+    return new;                              -- служебные задания, SQL-редактор
+  end if;
+  if current_setting('crm.branch_move', true) = 'on' then
+    return new;                              -- ЖК переезжает в другой филиал
+  end if;
+  if new.kind <> 'expense' or new.contract_payment_id is not null then
+    return new;                              -- приход выводит кассу из нуля
+  end if;
+
+  v_personal := new.paid_from = 'personal';
+
+  -- Правка вверх проверяется на разницу; во всех остальных случаях (новая
+  -- запись, смена валюты, вида или кассы) -- на всю сумму.
+  if tg_op = 'UPDATE' and old.kind = 'expense' and old.currency = new.currency
+     and old.paid_from is not distinct from new.paid_from
+     and old.created_by is not distinct from new.created_by
+     and (v_personal or old.branch_id is not distinct from new.branch_id) then
+    v_need := new.amount - old.amount;
+  else
+    v_need := new.amount;
+  end if;
+  if v_need <= 0.005 then
+    return new;
+  end if;
+
+  if v_personal then
+    perform pg_advisory_xact_lock(hashtextextended('finance:person:' || new.created_by::text || ':' || new.currency::text, 0));
+    v_have := crm.finance_person_balance(new.created_by, new.currency);
+  else
+    perform pg_advisory_xact_lock(hashtextextended(
+      'finance:company:' || coalesce(new.branch_id::text, '-') || ':' || new.currency::text, 0));
+    v_have := crm.finance_branch_cash(new.branch_id, new.currency);
+    v_label := crm.finance_branch_label(new.branch_id);
+  end if;
+
+  if v_need > v_have + 0.005 then
+    raise exception using
+      errcode = 'P0001',
+      message = case when v_personal
+        then format('Недостаточно денег на руках: доступно %s %s, расход %s %s',
+                    round(greatest(v_have, 0), 2), new.currency, round(v_need, 2), new.currency)
+        else format('Недостаточно денег в кассе%s: доступно %s %s, расход %s %s',
+                    coalesce(' «' || v_label || '»', ''),
+                    round(greatest(v_have, 0), 2), new.currency, round(v_need, 2), new.currency)
+      end,
+      hint = 'no_funds',
+      detail = jsonb_build_object(
+        'op', 'expense',
+        'scope', case when v_personal then 'personal' else 'company' end,
+        'currency', new.currency,
+        'available', round(greatest(v_have, 0), 2),
+        'requested', round(v_need, 2),
+        'branch', v_label
+      )::text;
+  end if;
+  return new;
+end;
+$$;
+
+create or replace function crm.finance_advances_guard()
+returns trigger
+language plpgsql
+security definer
+set search_path = crm, public
+as $$
+declare
+  v_need numeric;
+  v_have numeric;
+  v_give boolean := new.amount > 0;
+  v_label text;
+begin
+  if auth.uid() is null then
+    return new;
+  end if;
+
+  if tg_op = 'UPDATE' and old.currency = new.currency and old.person_id = new.person_id
+     and sign(old.amount) = sign(new.amount) then
+    v_need := abs(new.amount) - abs(old.amount);
+  else
+    v_need := abs(new.amount);
+  end if;
+  if v_need <= 0.005 then
+    return new;
+  end if;
+
+  if v_give then
+    perform pg_advisory_xact_lock(hashtextextended(
+      'finance:company:' || coalesce(new.branch_id::text, '-') || ':' || new.currency::text, 0));
+    v_have := crm.finance_branch_cash(new.branch_id, new.currency);
+    v_label := crm.finance_branch_label(new.branch_id);
+  else
+    perform pg_advisory_xact_lock(hashtextextended('finance:person:' || new.person_id::text || ':' || new.currency::text, 0));
+    v_have := crm.finance_person_balance(new.person_id, new.currency);
+  end if;
+
+  if v_need > v_have + 0.005 then
+    raise exception using
+      errcode = 'P0001',
+      message = case when v_give
+        then format('Недостаточно денег в кассе%s для выдачи: доступно %s %s, выдача %s %s',
+                    coalesce(' «' || v_label || '»', ''),
+                    round(greatest(v_have, 0), 2), new.currency, round(v_need, 2), new.currency)
+        else format('Нельзя вернуть больше, чем на руках: у человека %s %s, возврат %s %s',
+                    round(greatest(v_have, 0), 2), new.currency, round(v_need, 2), new.currency)
+      end,
+      hint = 'no_funds',
+      detail = jsonb_build_object(
+        'op', case when v_give then 'give' else 'return' end,
+        'scope', case when v_give then 'company' else 'personal' end,
+        'currency', new.currency,
+        'available', round(greatest(v_have, 0), 2),
+        'requested', round(v_need, 2),
+        'branch', v_label
+      )::text;
+  end if;
+  return new;
+end;
+$$;
+
+-- Сколько можно потратить. При «Все филиалы» -- вся касса компании (замок
+-- всё равно проверит кассу филиала того ЖК, по которому расход).
+create or replace function crm.finance_available()
+returns jsonb
+language plpgsql
+stable
+security definer
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_out jsonb := '[]'::jsonb;
+  c crm.currency;
+  v_personal boolean;
+  v_branch uuid;
+  v_cash numeric;
+begin
+  if v_uid is null or not (crm.can_manage_finance() or crm.is_finance_own()) then
+    return '[]'::jsonb;
+  end if;
+  v_personal := crm.finance_pays_personally(v_uid);
+  v_branch := crm.my_branch();
+  foreach c in array enum_range(null::crm.currency) loop
+    v_cash := case when v_branch is null then crm.finance_cash_value(c)
+                   else crm.finance_branch_cash(v_branch, c) end;
+    v_out := v_out || jsonb_build_array(jsonb_build_object(
+      'currency', c,
+      'scope', case when v_personal then 'personal' else 'company' end,
+      'available', case when v_personal then crm.finance_person_balance(v_uid, c) else v_cash end,
+      'cash', case when crm.can_manage_finance() then v_cash end
+    ));
+  end loop;
+  return v_out;
+end;
+$$;
+
+-- Касса на экране: при выбранном филиале -- его касса, при «Все филиалы» --
+-- общий итог по компании.
+create or replace function crm.finance_cash()
+returns jsonb
+language plpgsql
+stable
+security definer
+as $$
+declare
+  v_branch uuid;
+begin
+  if auth.uid() is not null and not crm.can_view_finance() then
+    return '[]'::jsonb;
+  end if;
+  v_branch := crm.my_branch();
+  if v_branch is null then
+    return coalesce((
+      select jsonb_agg(jsonb_build_object(
+               'currency', c.cur,
+               'value', crm.finance_cash_value(c.cur),
+               'on_hand', crm.finance_on_hand_value(c.cur)
+             ) order by c.cur)
+      from (
+        select distinct e.currency as cur from crm.finance_entries e
+        union
+        select distinct a.currency from crm.finance_advances a
+      ) c
+    ), '[]'::jsonb);
+  end if;
+  return coalesce((
+    select jsonb_agg(jsonb_build_object(
+             'currency', c.cur,
+             'value', crm.finance_branch_cash(v_branch, c.cur),
+             'on_hand', crm.finance_branch_on_hand(v_branch, c.cur)
+           ) order by c.cur)
+    from (
+      select distinct e.currency as cur from crm.finance_entries e where e.branch_id = v_branch
+      union
+      select distinct a.currency from crm.finance_advances a where a.branch_id = v_branch
+    ) c
+  ), '[]'::jsonb);
+end;
+$$;
+
+grant execute on function crm.finance_cash() to authenticated;
+
+-- Кассы по филиалам (для «Все филиалы»): филиал, валюта, в кассе, на руках.
+create or replace function crm.finance_cash_by_branch()
+returns jsonb
+language plpgsql
+stable
+security definer
+as $$
+declare
+  v_branch uuid;
+begin
+  if auth.uid() is null or not crm.can_view_finance() then
+    return '[]'::jsonb;
+  end if;
+  v_branch := crm.my_branch();
+  return coalesce((
+    select jsonb_agg(jsonb_build_object(
+             'branch_id', k.bid,
+             'name', b.name,
+             'currency', k.cur,
+             'value', crm.finance_branch_cash(k.bid, k.cur),
+             'on_hand', crm.finance_branch_on_hand(k.bid, k.cur)
+           ) order by b.name nulls first, k.cur)
+    from (
+      select distinct e.branch_id as bid, e.currency as cur from crm.finance_entries e
+      union
+      select distinct a.branch_id, a.currency from crm.finance_advances a
+    ) k
+    left join crm.branches b on b.id = k.bid
+    where v_branch is null or k.bid = v_branch
+  ), '[]'::jsonb);
+end;
+$$;
+
+revoke all on function crm.finance_cash_by_branch() from public, anon;
+grant execute on function crm.finance_cash_by_branch() to authenticated;
+
+-- Подотчётные: при выбранном филиале -- только люди этого филиала и те, кому
+-- выдавали из его кассы.
+create or replace function crm.finance_advance_people()
+returns jsonb
+language plpgsql
+stable
+security definer
+as $$
+declare
+  v_branch uuid;
+begin
+  if not crm.can_view_finance() then
+    raise exception 'Недостаточно прав';
+  end if;
+  v_branch := crm.my_branch();
+  return coalesce((
+    select jsonb_agg(p.j order by p.email)
+    from (
+      select u.email::text as email,
+             jsonb_build_object(
+               'id', u.id,
+               'email', u.email,
+               'balances', coalesce((
+                 select jsonb_agg(jsonb_build_object(
+                          'currency', k.cur,
+                          'issued', coalesce(a.issued, 0),
+                          'given', coalesce(a.given, 0),
+                          'returned', coalesce(a.returned, 0),
+                          'spent', coalesce(s.spent, 0),
+                          'balance', coalesce(a.issued, 0) - coalesce(s.spent, 0)
+                        ) order by k.cur)
+                 from (
+                   select currency::text as cur from crm.finance_advances where person_id = u.id
+                   union
+                   select currency::text from crm.finance_entries
+                   where created_by = u.id and paid_from = 'personal'
+                 ) k
+                 left join (
+                   select currency::text as cur,
+                          sum(amount) as issued,
+                          coalesce(sum(amount) filter (where amount > 0), 0) as given,
+                          coalesce(-sum(amount) filter (where amount < 0), 0) as returned
+                   from crm.finance_advances where person_id = u.id group by currency
+                 ) a on a.cur = k.cur
+                 left join (
+                   select currency::text as cur, sum(amount) as spent
+                   from crm.finance_entries
+                   where created_by = u.id and paid_from = 'personal'
+                   group by currency
+                 ) s on s.cur = k.cur
+               ), '[]'::jsonb)
+             ) as j
+      from auth.users u
+      where (exists (select 1 from crm.finance_advances a where a.person_id = u.id)
+             or exists (
+               select 1 from crm.profiles pr
+               where pr.id = u.id
+                 and coalesce(pr.finance_level, case pr.role when 'procurement' then 'own' end) = 'own'
+             ))
+        and (v_branch is null
+             or exists (select 1 from crm.profiles pr where pr.id = u.id and pr.branch_id = v_branch)
+             or exists (select 1 from crm.finance_advances a
+                        where a.person_id = u.id and a.branch_id = v_branch))
+    ) p
+  ), '[]'::jsonb);
+end;
+$$;
+
+grant execute on function crm.finance_advance_people() to authenticated;
+
+-- ЖК в выпадающих списках финансов -- только видимого филиала.
+create or replace function crm.finance_building_options()
+returns table (id uuid, name text)
+language plpgsql
+stable
+security definer
+set search_path = crm, public
+as $$
+declare
+  v_branch uuid;
+begin
+  if not (crm.can_view_finance() or crm.is_finance_own()) then
+    raise exception 'Недостаточно прав';
+  end if;
+  v_branch := crm.my_branch();
+  return query
+    select b.id, b.name from crm.buildings b
+    where v_branch is null or b.branch_id = v_branch
+    order by b.name;
+end;
+$$;
+
+-- Продажи по менеджерам -- по видимым ЖК.
+create or replace function crm.sales_by_manager(
+  p_from date default null,
+  p_to date default null,
+  p_building_id uuid default null
+)
+returns table (manager text, currency text, contracts bigint, total numeric, paid numeric)
+language plpgsql
+stable
+security definer
+set search_path = crm, public, auth
+as $$
+declare
+  v_ids uuid[];
+begin
+  if not (crm.is_admin() or crm.is_director()) then
+    raise exception 'Доступно только администратору и директору';
+  end if;
+  v_ids := crm.my_building_ids();
+  return query
+    select
+      coalesce(u.email::text, 'Без менеджера') as manager,
+      c.currency::text as currency,
+      count(*)::bigint as contracts,
+      sum(c.amount) as total,
+      sum(least(c.paid_amount, c.amount)) as paid
+    from crm.contracts c
+    join crm.objects o on o.id = c.object_id
+    left join auth.users u on u.id = c.created_by
+    where c.status <> 'cancelled'
+      and (p_from is null or c.signed_date >= p_from)
+      and (p_to is null or c.signed_date <= p_to)
+      and (p_building_id is null or o.building_id = p_building_id)
+      and (v_ids is null or o.building_id is null or o.building_id = any (v_ids))
+    group by 1, 2
+    order by 4 desc nulls last;
+end;
+$$;
+
+-- ---------- отчёты по финансам при выбранном филиале ----------
+-- Сводка: при выбранном филиале -- целиком по записям филиала.
+create or replace function crm.finance_overview(
+  p_from date default null,
+  p_to date default null,
+  p_building_id uuid default null,
+  p_company_only boolean default false
+)
+returns jsonb
+language sql
+stable
+security invoker
+set search_path = crm, public
+as $$
+with
+bounds as (
+  select
+    p_from as pf,
+    p_to as pt,
+    case when p_from is null then null::date
+         when p_from = date_trunc('month', p_from)::date then p_from
+         else (date_trunc('month', p_from) + interval '1 month')::date end as m0,
+    case when p_to is null then null::date
+         when p_to = (date_trunc('month', p_to) + interval '1 month' - interval '1 day')::date
+           then p_to + 1
+         else date_trunc('month', p_to)::date end as m1
+),
+flags as (
+  select *,
+         ((select crm.my_branch()) is null and (m0 is null or m1 is null or m0 < m1)) as has_full
+  from bounds
+),
+rolled as (
+  select m.month, m.kind, m.currency, m.building_key, m.category_key, m.total, m.entries
+  from crm.finance_monthly m, flags f
+  where f.has_full
+    and (f.m0 is null or m.month >= f.m0)
+    and (f.m1 is null or m.month < f.m1)
+    and (p_building_id is null or m.building_key = p_building_id)
+    and (not p_company_only or m.building_key = '00000000-0000-0000-0000-000000000000'::uuid)
+),
+raw_rows as (
+  select t.* from crm.finance_entries t
+  where (select not has_full from flags)
+    and ((select pf from flags) is null or t.occurred_on >= (select pf from flags))
+    and ((select pt from flags) is null or t.occurred_on <= (select pt from flags))
+  union all
+  select t.* from crm.finance_entries t
+  where (select has_full and pf is not null and m0 is not null from flags)
+    and t.occurred_on >= (select pf from flags)
+    and t.occurred_on < (select m0 from flags)
+  union all
+  select t.* from crm.finance_entries t
+  where (select has_full and pt is not null and m1 is not null from flags)
+    and t.occurred_on >= (select m1 from flags)
+    and t.occurred_on <= (select pt from flags)
+),
+raw as (
+  select date_trunc('month', r.occurred_on)::date as month, r.kind, r.currency,
+         coalesce(r.building_id, '00000000-0000-0000-0000-000000000000'::uuid) as building_key,
+         coalesce(r.category_id, '00000000-0000-0000-0000-000000000000'::uuid) as category_key,
+         sum(r.amount) as total, count(*)::int as entries
+  from raw_rows r
+  where (p_building_id is null or r.building_id = p_building_id)
+    and (not p_company_only or r.building_id is null)
+  group by 1, 2, 3, 4, 5
+),
+parts as (
+  select * from rolled
+  union all
+  select * from raw
+),
+totals as (
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'currency', currency, 'income', income, 'expense', expense, 'entries', entries
+  ) order by currency), '[]'::jsonb) as v
+  from (
+    select currency::text as currency,
+           coalesce(sum(total) filter (where kind = 'income'), 0) as income,
+           coalesce(sum(total) filter (where kind = 'expense'), 0) as expense,
+           sum(entries)::int as entries
+    from parts group by currency
+  ) s
+),
+by_month as (
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'month', month, 'currency', currency, 'income', income, 'expense', expense
+  ) order by month, currency), '[]'::jsonb) as v
+  from (
+    select to_char(month, 'YYYY-MM') as month, currency::text as currency,
+           coalesce(sum(total) filter (where kind = 'income'), 0) as income,
+           coalesce(sum(total) filter (where kind = 'expense'), 0) as expense
+    from parts group by month, currency
+  ) s
+),
+by_category as (
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'kind', kind, 'category_id', category_id, 'name', name, 'code', code,
+    'currency', currency, 'total', total
+  ) order by kind, total desc), '[]'::jsonb) as v
+  from (
+    select p.kind::text as kind,
+           case when p.category_key = '00000000-0000-0000-0000-000000000000'::uuid
+                then null else p.category_key end as category_id,
+           c.name, c.code, p.currency::text as currency, sum(p.total) as total
+    from parts p
+    left join crm.finance_categories c on c.id = p.category_key
+    group by p.kind, p.category_key, c.name, c.code, p.currency
+  ) s
+),
+by_building as (
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'building_id', building_id, 'name', name, 'currency', currency,
+    'income', income, 'expense', expense
+  ) order by name nulls last, currency), '[]'::jsonb) as v
+  from (
+    select case when p.building_key = '00000000-0000-0000-0000-000000000000'::uuid
+                then null else p.building_key end as building_id,
+           b.name, p.currency::text as currency,
+           coalesce(sum(p.total) filter (where p.kind = 'income'), 0) as income,
+           coalesce(sum(p.total) filter (where p.kind = 'expense'), 0) as expense
+    from parts p
+    left join crm.buildings b on b.id = p.building_key
+    group by p.building_key, b.name, p.currency
+  ) s
+)
+select jsonb_build_object(
+  'totals', (select v from totals),
+  'by_month', (select v from by_month),
+  'by_category', (select v from by_category),
+  'by_building', (select v from by_building)
+);
+$$;
+
+grant execute on function crm.finance_overview(date, date, uuid, boolean) to authenticated;
+
+-- Движение денег по месяцам: при выбранном филиале -- по записям филиала.
+create or replace function crm.finance_cashflow(p_from date, p_to date)
+returns jsonb
+language sql
+stable
+security invoker
+as $$
+with
+months as materialized (
+  select g::date as month
+  from generate_series(date_trunc('month', p_from)::date, date_trunc('month', p_to)::date, interval '1 month') g
+),
+cur as materialized (
+  select unnest(enum_range(null::crm.currency)) as currency
+),
+grid as materialized (
+  select mo.month, c.currency from months mo cross join cur c
+),
+flow as materialized (
+  select x.month, x.currency, sum(x.income) as income, sum(x.expense) as expense
+  from (
+    select m.month, m.currency,
+           coalesce(sum(m.total) filter (where m.kind = 'income'), 0) as income,
+           coalesce(sum(m.total) filter (where m.kind = 'expense'), 0) as expense
+    from crm.finance_monthly m
+    where (select crm.my_branch()) is null
+    group by m.month, m.currency
+    union all
+    select date_trunc('month', e.occurred_on)::date, e.currency,
+           coalesce(sum(e.amount) filter (where e.kind = 'income'), 0),
+           coalesce(sum(e.amount) filter (where e.kind = 'expense'), 0)
+    from crm.finance_entries e
+    where (select crm.my_branch()) is not null and (select crm.can_view_finance())
+    group by 1, 2
+  ) x
+  group by x.month, x.currency
+),
+adv as materialized (
+  select a.person_id, date_trunc('month', a.given_on)::date as month, a.currency, sum(a.amount) as amt
+  from crm.finance_advances a
+  group by 1, 2, 3
+),
+people as materialized (
+  select distinct person_id from crm.finance_advances
+),
+spent as materialized (
+  select e.created_by as person_id, date_trunc('month', e.occurred_on)::date as month,
+         e.currency, sum(e.amount) as amt
+  from crm.finance_entries e
+  where e.paid_from = 'personal'
+    and e.created_by in (select person_id from people)
+  group by 1, 2, 3
+),
+net as materialized (
+  select g.month, g.currency,
+         coalesce((select sum(f2.income - f2.expense) from flow f2
+                   where f2.currency = g.currency and f2.month <= g.month), 0) as net
+  from grid g
+),
+held as materialized (
+  select g.month, g.currency,
+         coalesce(sum(greatest(b.bal, 0)), 0) as on_hand
+  from grid g
+  left join lateral (
+    select p.person_id,
+           coalesce((select sum(a2.amt) from adv a2
+                     where a2.person_id = p.person_id and a2.currency = g.currency and a2.month <= g.month), 0)
+         - coalesce((select sum(s2.amt) from spent s2
+                     where s2.person_id = p.person_id and s2.currency = g.currency and s2.month <= g.month), 0) as bal
+    from people p
+  ) b on true
+  group by g.month, g.currency
+),
+series as (
+  select g.month, g.currency,
+         coalesce(f.income, 0) as income,
+         coalesce(f.expense, 0) as expense,
+         coalesce((select sum(a3.amt) from adv a3 where a3.month = g.month and a3.currency = g.currency), 0) as advances,
+         n.net - h.on_hand as cash_end
+  from grid g
+  left join flow f on f.month = g.month and f.currency = g.currency
+  join net n on n.month = g.month and n.currency = g.currency
+  join held h on h.month = g.month and h.currency = g.currency
+)
+select coalesce(jsonb_agg(jsonb_build_object(
+  'month', to_char(month, 'YYYY-MM'),
+  'currency', currency,
+  'income', income,
+  'expense', expense,
+  'advances', advances,
+  'cash_end', cash_end
+) order by month, currency), '[]'::jsonb)
+from series;
+$$;
+
+grant execute on function crm.finance_cashflow(date, date) to authenticated;
+
+-- ---------- выбор филиала и назначение ----------
+-- Что показать в шапке: выбранный филиал, закреплён ли человек, список.
+create or replace function crm.my_branch_info()
+returns jsonb
+language sql
+stable
+security definer
+as $$
+  select jsonb_build_object(
+    'current', crm.my_branch(),
+    'fixed', crm.my_fixed_branch() is not null,
+    'branches', coalesce((
+      select jsonb_agg(jsonb_build_object('id', b.id, 'name', b.name) order by b.name)
+      from crm.branches b
+    ), '[]'::jsonb)
+  )
+  where crm.my_role() <> 'none';
+$$;
+revoke all on function crm.my_branch_info() from public, anon;
+grant execute on function crm.my_branch_info() to authenticated;
+
+create or replace function crm.set_view_branch(p_branch uuid)
+returns void
+language plpgsql
+security definer
+as $$
+begin
+  if auth.uid() is null or crm.my_role() = 'none' then
+    raise exception 'Нет доступа';
+  end if;
+  if p_branch is not null and not exists (select 1 from crm.branches b where b.id = p_branch) then
+    raise exception 'Филиал не найден';
+  end if;
+  update crm.profiles set view_branch_id = p_branch where id = auth.uid();
+end;
+$$;
+revoke all on function crm.set_view_branch(uuid) from public, anon;
+grant execute on function crm.set_view_branch(uuid) to authenticated;
+
+create or replace function crm.set_user_branch(p_user uuid, p_branch uuid)
+returns void
+language plpgsql
+security definer
+as $$
+begin
+  if not crm.is_admin() then
+    raise exception 'Только администратор';
+  end if;
+  if p_branch is not null and not exists (select 1 from crm.branches b where b.id = p_branch) then
+    raise exception 'Филиал не найден';
+  end if;
+  update crm.profiles set branch_id = p_branch where id = p_user;
+  if not found then
+    raise exception 'Сначала выдайте сотруднику роль';
+  end if;
+end;
+$$;
+revoke all on function crm.set_user_branch(uuid, uuid) from public, anon;
+grant execute on function crm.set_user_branch(uuid, uuid) to authenticated;
+
+-- ---------- список сотрудников: + 2FA, + филиал ----------
+drop function if exists crm.list_staff();
+create or replace function crm.list_staff()
+returns table (
+  id uuid, email text, role text, created_at timestamptz,
+  sales_level text, finance_level text, mfa boolean, branch_id uuid
+)
+language plpgsql
+security definer
+stable
+as $$
+declare
+  v_has_factors boolean := pg_catalog.to_regclass('auth.mfa_factors') is not null;
+begin
+  if not crm.is_admin() then
+    raise exception 'Только администратор может видеть список сотрудников';
+  end if;
+  if v_has_factors then
+    return query execute $q$
+      select u.id, u.email::text, coalesce(p.role, 'none'), u.created_at,
+             p.sales_level, p.finance_level,
+             exists (select 1 from auth.mfa_factors f where f.user_id = u.id and f.status::text = 'verified'),
+             p.branch_id
+      from auth.users u
+      left join crm.profiles p on p.id = u.id
+      order by u.created_at asc
+    $q$;
+  else
+    return query
+      select u.id, u.email::text, coalesce(p.role, 'none'), u.created_at,
+             p.sales_level, p.finance_level, false, p.branch_id
+      from auth.users u
+      left join crm.profiles p on p.id = u.id
+      order by u.created_at asc;
+  end if;
+end;
+$$;
+
+grant execute on function crm.list_staff() to authenticated;
+
+notify pgrst, 'reload schema';

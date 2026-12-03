@@ -6,9 +6,11 @@ import { BackLink } from "@/components/BackLink";
 import { useLocale } from "@/lib/i18n/LocaleProvider";
 import { createClient } from "@/lib/supabase/client";
 import { useRole, type Role } from "@/lib/auth/useRole";
+import { useBranches, type Branch } from "@/lib/branches/useBranches";
 import { defaultAccess, isFinanceLevel, isLevel, type FinanceLevel, type Level } from "@/lib/auth/access";
 import type { Building } from "@/lib/buildings/types";
 import { PageTitle } from "@/components/PageTitle";
+import { useConfirm } from "@/components/ConfirmDialog";
 
 // A user in the staff list can be role-less ("none") -- that's a person
 // created in Supabase Auth who hasn't been given a role yet. The whole
@@ -22,6 +24,10 @@ type StaffUser = {
   // Individual overrides of what the role allows; null = "by role".
   sales_level?: Level | null;
   finance_level?: FinanceLevel | null;
+  // Sign-in with a code is connected (block 093); absent on an older database.
+  mfa?: boolean;
+  // Branch the employee belongs to (block 094); absent on an older database.
+  branch_id?: string | null;
 };
 
 // Where an account is open right now (crm.list_sessions): the device it last
@@ -51,6 +57,8 @@ export default function UsersPage() {
   const { t } = useLocale();
   const once = useSingleFlight();
   const { role, loading: roleLoading } = useRole();
+  const { info: branchInfo } = useBranches(role === "admin");
+  const branches = branchInfo?.branches ?? [];
 
   const [users, setUsers] = useState<StaffUser[]>([]);
   const [buildings, setBuildings] = useState<Building[]>([]);
@@ -171,6 +179,37 @@ export default function UsersPage() {
       setError(rpcError.message);
       setUsers(prev); // revert
     }
+  };
+
+  // Branch of an employee (block 094): they then see only that branch.
+  const handleBranchChange = async (userId: string, branchId: string) => {
+    const prev = users;
+    setUsers((us) => us.map((x) => (x.id === userId ? { ...x, branch_id: branchId || null } : x)));
+    const { error: rpcError } = await createClient()
+      .schema("crm")
+      .rpc("set_user_branch", { p_user: userId, p_branch: branchId || null });
+    if (rpcError) {
+      setError(rpcError.message);
+      setUsers(prev);
+    }
+  };
+
+  // «Сбросить 2FA»: the employee lost the phone with the code app.
+  const confirm = useConfirm();
+  const handleResetMfa = async (u: StaffUser) => {
+    if (!(await confirm(t.security.resetConfirm.replace("{email}", u.email ?? "")))) return;
+    setError(null);
+    const res = await fetch("/api/admin/users", {
+      method: "PATCH",
+      headers: await authHeaders(),
+      body: JSON.stringify({ userId: u.id, action: "reset-mfa" }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    if (!res.ok || data.error) {
+      setError(data.error ?? res.statusText);
+      return;
+    }
+    setUsers((us) => us.map((x) => (x.id === u.id ? { ...x, mfa: false } : x)));
   };
 
   const handleSingleSession = async () => {
@@ -369,6 +408,9 @@ export default function UsersPage() {
                   onRoleChange={(r) => handleRoleChange(u.id, r)}
                   onAccessChange={(next) => handleAccessChange(u.id, next)}
                   onToggleBuilding={(bId) => toggleAssignment(u.id, bId)}
+                  onResetMfa={() => void handleResetMfa(u)}
+                  branches={branches}
+                  onBranchChange={(b) => void handleBranchChange(u.id, b)}
                   t={t}
                 />
               ))}
@@ -391,6 +433,9 @@ function UserRow({
   onRoleChange,
   onAccessChange,
   onToggleBuilding,
+  onResetMfa,
+  branches,
+  onBranchChange,
   t,
 }: {
   user: StaffUser;
@@ -403,8 +448,13 @@ function UserRow({
   onRoleChange: (r: StaffRole) => void;
   onAccessChange: (next: { sales: Level | null; finance: FinanceLevel | null }) => void;
   onToggleBuilding: (buildingId: string) => void;
+  onResetMfa: () => void;
+  branches: Branch[];
+  onBranchChange: (branchId: string) => void;
   t: ReturnType<typeof useLocale>["t"];
 }) {
+  // Admin and director see every branch whatever is set here.
+  const showBranch = branches.length > 0 && user.role !== "none" && user.role !== "admin" && user.role !== "director";
   // Everyone with a role except the admin (whose access cannot be reduced)
   // gets the access panel: the two levels, and for a manager the buildings.
   const hasPanel = user.role !== "none" && user.role !== "admin";
@@ -423,6 +473,11 @@ function UserRow({
       <tr className="border-b border-[var(--border-c2)] last:border-0">
         <td className="px-4 py-2.5">
           {user.email}
+          {user.mfa && (
+            <span className="ml-1.5 rounded-full bg-[var(--wash-emerald)] px-1.5 py-px text-[10px] font-bold text-[var(--wash-emerald-ink)]">
+              {t.security.badge}
+            </span>
+          )}
           <span className="block text-xs text-[var(--ink-5)]">
             {session
               ? t.users.sessionOn
@@ -443,11 +498,32 @@ function UserRow({
               </option>
             ))}
           </select>
+          {showBranch && (
+            <select
+              value={user.branch_id ?? ""}
+              onChange={(e) => onBranchChange(e.target.value)}
+              title={t.branches.userHint}
+              aria-label={t.branches.field}
+              className="mt-1 block max-w-[11rem] truncate rounded-md border border-[var(--field-border)] bg-[var(--surface-1)] px-2 py-1 text-xs text-[var(--ink-3)]"
+            >
+              <option value="">{t.branches.none}</option>
+              {branches.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+          )}
         </td>
         <td className="px-4 py-2.5 text-[var(--ink-4)]">
           {new Date(user.created_at).toLocaleDateString()}
         </td>
         <td className="px-4 py-2.5">
+          {user.mfa && (
+            <button type="button" onClick={onResetMfa} className="btn btn-light btn-xs mb-1 mr-1">
+              {t.security.reset}
+            </button>
+          )}
           {hasPanel && (
             <button
               type="button"

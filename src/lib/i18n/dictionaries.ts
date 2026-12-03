@@ -1,8 +1,14 @@
+import { securityRu, securityTj, serverRu, serverTj } from "@/lib/i18n/security";
+import { branchesRu, branchesTj } from "@/lib/i18n/branches";
+
 export const locales = ["ru", "tj"] as const;
 export type Locale = (typeof locales)[number];
 
 export const dictionaries = {
   ru: {
+    security: securityRu,
+    server: serverRu,
+    branches: branchesRu,
     appName: "RealEstate CRM",
     access: {
       pendingTitle: "Доступ не выдан",
@@ -922,7 +928,7 @@ export const dictionaries = {
         blockersTitle: "Пока рассылка не сможет отправить ни одного SMS:",
         blockerCreds: "Не заполнены API-ключ или имя отправителя",
         blockerCronSecret:
-          "На сервере не задана переменная CRON_SECRET (Vercel → Project Settings → Environment Variables). Без неё ночной запуск отклоняется, и SMS не уходят.",
+          "Фоновые задачи не включены: Настройки → Подключения → «Включить фоновые задачи». Без этого рассылка сама не запускается.",
         blockerProjectMismatch:
           "SUPABASE_SERVICE_ROLE_KEY на сервере принадлежит другому проекту Supabase. Возьмите service_role из того же проекта (Project Settings → API) и сделайте Redeploy.",
         broadcastRow: "Своя рассылка",
@@ -984,7 +990,7 @@ export const dictionaries = {
         title: "Отчёты в Telegram",
         hint: "Утренняя сводка руководителю, итоги дня вечером и статус ночного бэкапа. Получать могут только админ и директор.",
         botTitle: "Бот",
-        noToken: "На сервере не задан TELEGRAM_BOT_TOKEN. Создайте бота у @BotFather, положите токен в переменные окружения сервера и перезапустите сайт.",
+        noToken: "Не задан токен бота. Создайте бота у @BotFather и вставьте токен: Настройки → Подключения → Telegram-бот.",
         bot: "Бот: @{name}",
         webhookOk: "Бот подключён к этому сайту",
         webhookOff: "Бот ещё не направлен на этот сайт",
@@ -1034,10 +1040,10 @@ export const dictionaries = {
         save: "Сохранить",
         saved: "Сохранено",
         checks: "Проверка настроек сервера",
-        checkPassword: "Пароль архива (BACKUP_PASSWORD)",
-        checkSmtp: "Отправка почты (SMTP_*)",
+        checkPassword: "Пароль архива (Подключения)",
+        checkSmtp: "Отправка почты (Подключения)",
         checkImap: "Удаление старых писем (IMAP)",
-        checkCron: "Планировщик (CRON_SECRET)",
+        checkCron: "Фоновые задачи (Подключения)",
         checkTick: "Пульс планировщика",
         tickNever: "ещё не вызывался",
         ok: "есть",
@@ -1053,7 +1059,7 @@ export const dictionaries = {
         folderNightly: "ночной",
         folderManual: "вручную",
         folderBeforeRestore: "до восстановления",
-        passwordNote: "Пароль от архива в письмах не пишется — сохраните BACKUP_PASSWORD в надёжном месте. Без него архив не открыть.",
+        passwordNote: "Пароль от архива в письмах не пишется — запишите его (Настройки → Подключения) в надёжном месте. Без него архив не открыть.",
         restoreTitle: "Восстановление из файла",
         restoreHint: "Загрузите ZIP-бэкап или выберите файл из хранилища выше. Сначала покажем, что в нём, — база не меняется, пока вы не подтвердите.",
         upload: "Выбрать файл .zip",
@@ -1143,9 +1149,9 @@ export const dictionaries = {
       roleNone: "Без доступа",
       empty: "Пользователей пока нет",
       howToTitle: "Как добавить сотрудника",
-      howTo1: "Supabase → Authentication → Users → Add user (email, пароль, включить Auto Confirm).",
-      howTo2: "Обновите эту страницу — новый пользователь появится в списке ниже.",
-      howTo3: "Выберите ему роль (и объекты для менеджера) прямо здесь.",
+      howTo1: "Нажмите «Создать сразу здесь» ниже: e-mail, временный пароль и роль.",
+      howTo2: "Передайте сотруднику e-mail и пароль — он сменит пароль сам (Безопасность).",
+      howTo3: "Менеджеру отметьте его ЖК; при необходимости измените доступ к разделам.",
       showCreate: "Создать сразу здесь (нужен служебный ключ) →",
       hideCreate: "Скрыть форму создания",
       rolesHint: "Менеджер видит только назначенные ему ЖК. Директор видит всё, но не может ничего изменять.",
@@ -1275,7 +1281,7 @@ export const dictionaries = {
     },
     password: {
       title: "Сменить пароль",
-      hint: "Смените пароль после первого входа под стандартным аккаунтом.",
+      hint: "Смените временный пароль, который выдал администратор.",
       new: "Новый пароль",
       repeat: "Повторите пароль",
       save: "Сохранить",
@@ -1607,6 +1613,9 @@ export const dictionaries = {
     },
   },
   tj: {
+    security: securityTj,
+    server: serverTj,
+    branches: branchesTj,
     appName: "RealEstate CRM",
     access: {
       pendingTitle: "Дастрасӣ дода нашудааст",
@@ -2524,7 +2533,7 @@ export const dictionaries = {
         blockersTitle: "Ҳоло фиристодан ягон SMS фиристода наметавонад:",
         blockerCreds: "Калиди API ё номи фиристанда холӣ аст",
         blockerCronSecret:
-          "Дар сервер тағйирёбандаи CRON_SECRET муқаррар нашудааст (Vercel → Project Settings → Environment Variables). Бе он иҷрои шабона рад мешавад ва SMS намеравад.",
+          "Корҳои заминавӣ фаъол нестанд: Танзимот → Пайвастҳо → «Фаъол кардани корҳои заминавӣ». Бе ин фиристодан худ ба худ оғоз намешавад.",
         blockerProjectMismatch:
           "SUPABASE_SERVICE_ROLE_KEY дар сервер ба лоиҳаи дигари Supabase тааллуқ дорад. service_role-ро аз ҳамон лоиҳа гиред (Project Settings → API) ва Redeploy кунед.",
         broadcastRow: "Фиристодани матни худ",
@@ -2586,7 +2595,7 @@ export const dictionaries = {
         title: "Ҳисоботҳо дар Telegram",
         hint: "Ҳисоботи саҳарӣ ба роҳбар, натиҷаҳои рӯз бегоҳ ва ҳолати нусхаи эҳтиётии шабона. Танҳо админ ва директор гирифта метавонанд.",
         botTitle: "Бот",
-        noToken: "Дар сервер TELEGRAM_BOT_TOKEN муқаррар нашудааст. Ботро дар @BotFather созед, токенро ба тағйирёбандаҳои муҳити сервер гузоред ва сайтро аз нав оғоз кунед.",
+        noToken: "Токени бот муқаррар нашудааст. Ботро дар @BotFather созед ва токенро гузоред: Танзимот → Пайвастҳо → Telegram-бот.",
         bot: "Бот: @{name}",
         webhookOk: "Бот ба ин сайт пайваст аст",
         webhookOff: "Бот ҳанӯз ба ин сайт равона нашудааст",
@@ -2636,10 +2645,10 @@ export const dictionaries = {
         save: "Захира кардан",
         saved: "Захира шуд",
         checks: "Санҷиши танзимоти сервер",
-        checkPassword: "Пароли бойгонӣ (BACKUP_PASSWORD)",
-        checkSmtp: "Фиристодани почта (SMTP_*)",
+        checkPassword: "Пароли бойгонӣ (Пайвастҳо)",
+        checkSmtp: "Фиристодани почта (Пайвастҳо)",
         checkImap: "Нест кардани мактубҳои кӯҳна (IMAP)",
-        checkCron: "Банақшагир (CRON_SECRET)",
+        checkCron: "Корҳои заминавӣ (Пайвастҳо)",
         checkTick: "Набзи банақшагир",
         tickNever: "ҳанӯз даъват нашудааст",
         ok: "ҳаст",
@@ -2655,7 +2664,7 @@ export const dictionaries = {
         folderNightly: "шабона",
         folderManual: "дастӣ",
         folderBeforeRestore: "пеш аз барқарорсозӣ",
-        passwordNote: "Пароли бойгонӣ дар мактубҳо навишта намешавад — BACKUP_PASSWORD-ро дар ҷои боэътимод нигоҳ доред. Бе он бойгониро кушодан мумкин нест.",
+        passwordNote: "Пароли бойгонӣ дар мактубҳо навишта намешавад — онро (Танзимот → Пайвастҳо) дар ҷои боэътимод нигоҳ доред. Бе он бойгониро кушодан мумкин нест.",
         restoreTitle: "Барқарорсозӣ аз файл",
         restoreHint: "Нусхаи ZIP-ро бор кунед ё файлро аз анбори боло интихоб кунед. Аввал нишон медиҳем, ки дар он чӣ ҳаст — то тасдиқи шумо база тағйир намеёбад.",
         upload: "Интихоби файли .zip",
@@ -2745,9 +2754,9 @@ export const dictionaries = {
       roleNone: "Бе дастрасӣ",
       empty: "Ҳанӯз корбар нест",
       howToTitle: "Чӣ тавр кормандро илова кардан",
-      howTo1: "Supabase → Authentication → Users → Add user (email, парол, Auto Confirm-ро фаъол кунед).",
-      howTo2: "Ин саҳифаро нав кунед — корбари нав дар рӯйхати поён пайдо мешавад.",
-      howTo3: "Ба ӯ нақш (ва барои менеҷер объектҳо) маҳз дар ҳамин ҷо интихоб кунед.",
+      howTo1: "Дар поён «Дарҳол дар ин ҷо сохтан»-ро пахш кунед: e-mail, пароли муваққатӣ ва нақш.",
+      howTo2: "E-mail ва паролро ба корманд диҳед — ӯ паролро худаш иваз мекунад (Бехатарӣ).",
+      howTo3: "Ба менеҷер маҷмааҳои ӯро қайд кунед; агар лозим бошад, дастрасӣ ба бахшҳоро иваз кунед.",
       showCreate: "Дарҳол дар ин ҷо сохтан (калиди хизматӣ лозим аст) →",
       hideCreate: "Пинҳон кардани шакли сохтан",
       rolesHint: "Менеҷер танҳо МИ-ҳои таъиншударо мебинад. Директор ҳамаро мебинад, вале чизе тағир дода наметавонад.",
@@ -2859,7 +2868,7 @@ export const dictionaries = {
     },
     password: {
       title: "Иваз кардани парол",
-      hint: "Пас аз воридшавии аввал бо аккаунти стандартӣ паролро иваз кунед.",
+      hint: "Пароли муваққатиеро, ки администратор додааст, иваз кунед.",
       new: "Пароли нав",
       repeat: "Паролро такрор кунед",
       save: "Нигоҳ доштан",

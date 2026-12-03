@@ -25,12 +25,32 @@ export function missingServiceEnv(): string {
   return `Не задана переменная окружения ${missing.join(" и ")} на сервере (Vercel → Project Settings → Environment Variables). Без неё создание аккаунтов невозможно.`;
 }
 
-export async function requireUser(supabase: ServiceClient, request: Request) {
+// Two-factor sign-in (block 093): has this session entered the code, if it
+// needs one? Asked of the database AS THE CALLER (crm.mfa_ok), so the server
+// and the site follow one rule. A database without block 093 has no such
+// function -- then nobody needs a code yet.
+export async function sessionMfaOk(request: Request): Promise<boolean> {
+  const caller = getUserScopedClient(request);
+  if (!caller) return false;
+  const { data, error } = await caller.rpc("mfa_ok");
+  if (error) return error.code === "PGRST202" || error.code === "42883";
+  return data === true;
+}
+
+// The signed-in user behind the request, or null. Unless allowWithoutCode is
+// set, a session that still owes its two-factor code counts as not signed in
+// (only the sign-in steps themselves may run before the code).
+export async function requireUser(
+  supabase: ServiceClient,
+  request: Request,
+  opts: { allowWithoutCode?: boolean } = {}
+) {
   const authHeader = request.headers.get("authorization");
   const token = authHeader?.replace(/^Bearer\s+/i, "");
   if (!token) return null;
   const { data, error } = await supabase.auth.getUser(token);
   if (error || !data.user) return null;
+  if (!opts.allowWithoutCode && !(await sessionMfaOk(request))) return null;
   return data.user;
 }
 
@@ -43,7 +63,7 @@ export async function checkAdmin(
   request: Request
 ): Promise<
   | { ok: true; user: { id: string; email?: string } }
-  | { ok: false; reason: "no-token" | "bad-token" | "no-profile" | "not-admin"; detail?: string }
+  | { ok: false; reason: "no-token" | "bad-token" | "no-profile" | "not-admin" | "mfa"; detail?: string }
 > {
   const authHeader = request.headers.get("authorization");
   const token = authHeader?.replace(/^Bearer\s+/i, "");
@@ -62,6 +82,7 @@ export async function checkAdmin(
   }
   if (!profile) return { ok: false, reason: "no-profile" };
   if (profile.role !== "admin") return { ok: false, reason: "not-admin" };
+  if (!(await sessionMfaOk(request))) return { ok: false, reason: "mfa" };
   return { ok: true, user: data.user };
 }
 
@@ -132,9 +153,11 @@ export function adminErrorMessage(check: Awaited<ReturnType<typeof checkAdmin>>)
       return `Сервер не смог проверить вашу сессию (${check.detail ?? "нет деталей"}). ${formatHint ?? `Чаще всего это значит, что ${generic}`}`;
     }
     case "no-profile":
-      return "У вашей учётной записи нет роли. Выполните в Supabase → SQL Editor: insert into crm.profiles (id, role) select id, 'admin' from auth.users where email = 'ВАШ_EMAIL' on conflict (id) do update set role = 'admin'; — затем выйдите и войдите заново.";
+      return "У вашей учётной записи нет роли. Роль выдаёт администратор: Настройки → Доступ → Сотрудники.";
     case "not-admin":
-      return "Ваша роль — не админ. Смените роль тем же SQL (set role = 'admin') и перезайдите.";
+      return "Это может только администратор. Роль меняет администратор: Настройки → Доступ → Сотрудники.";
+    case "mfa":
+      return "Подтвердите вход кодом из приложения-аутентификатора (двухфакторная защита): обновите страницу или войдите заново.";
   }
 }
 

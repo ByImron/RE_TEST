@@ -26,18 +26,27 @@ Next.js (App Router) · Supabase (Postgres, схема `crm`, RLS) · Tailwind �
 ## Установка
 
 1. **База**: Supabase → SQL Editor → выполнить `supabase/000_full_setup.sql`
-   (один файл — вся база). Подробности в [supabase/README.md](supabase/README.md).
-2. **Первый админ**: Authentication → Users → Add user (Auto Confirm), затем
-   в SQL Editor `select crm.promote_to_admin('ваш@email');`. Автоматически
-   админом никто не становится.
-3. **Закрыть регистрацию**: Authentication → Sign In / Providers →
-   Allow new users to sign up → **OFF**.
-4. **Схему `crm` открыть наружу**: Project Settings → API → Exposed schemas →
-   добавить `crm`. Без этого шага программа подключится, но не увидит ни одной
-   таблицы — PostgREST отдаёт только перечисленные там схемы.
-5. **Переменные окружения**: см. `.env.local.example`. В Vercel задать
+   (один файл — вся база; при обновлении программы выполняется ещё раз).
+   Подробности в [supabase/README.md](supabase/README.md).
+2. **Схему `crm` открыть наружу**: Project Settings → API → Exposed schemas →
+   добавить `crm`. Без этого программа не увидит ни одной таблицы.
+3. **Три ключа на хостинге** (из одного проекта Supabase!):
    `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`,
-   `SUPABASE_SERVICE_ROLE_KEY` (все из одного проекта!) → Redeploy.
+   `SUPABASE_SERVICE_ROLE_KEY` → Redeploy. Больше ничего в переменные
+   окружения вписывать не нужно.
+4. **Первый вход = администратор**: Supabase → Authentication → Users →
+   Add user (свой e-mail и пароль, Auto Confirm User). Войдите на сайт этим
+   аккаунтом — вы станете администратором. Остальных сотрудников заводите
+   на сайте: Настройки → Сотрудники.
+5. **Закрыть регистрацию**: Authentication → Sign In / Providers →
+   Allow new users to sign up → **OFF**.
+6. **Остальное — на сайте**, Настройки:
+   - **Подключения** — кнопка «Включить фоновые задачи» (напоминания, отчёты
+     в Telegram, ночной бэкап работают сами), почта для отправки, токен
+     Telegram-бота, пароль архива бэкапа;
+   - **Доступ** — для каких ролей обязателен вход по коду с телефона
+     (по умолчанию админ, директор, бухгалтер);
+   - **Компания → Филиалы** — если у компании несколько отделений.
 
 Перенос на другой Vercel/Supabase или запуск на своём компьютере как сервере —
 [DEPLOY.md](DEPLOY.md).

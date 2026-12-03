@@ -10,6 +10,7 @@ import { useLocale } from "@/lib/i18n/LocaleProvider";
 import { SetupNotice } from "@/components/SetupNotice";
 import { BuildingForm } from "@/components/BuildingForm";
 import { useRole } from "@/lib/auth/useRole";
+import { useBranches } from "@/lib/branches/useBranches";
 import { emptyBuildingInput } from "@/lib/buildings/types";
 import { PageTitle } from "@/components/PageTitle";
 
@@ -28,6 +29,12 @@ export default function NewBuildingPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [values, setValues] = useState(emptyBuildingInput);
+  // Branches (block 094): with one chosen in the header the new building goes
+  // there -- otherwise it would vanish from the screen right after saving.
+  const { info: branchInfo } = useBranches(configured && role === "admin");
+  const branches = branchInfo?.branches ?? [];
+  const lockedBranch = branchInfo?.current ?? null;
+  const formValues = lockedBranch ? { ...values, branch_id: lockedBranch } : values;
 
   const handleSubmit = async () => {
     setSubmitting(true);
@@ -45,6 +52,7 @@ export default function NewBuildingPage() {
         facade_url: values.facade_url || null,
         plan_url: values.plan_url || null,
         construction_status: values.construction_status,
+        ...(branches.length > 0 ? { branch_id: formValues.branch_id || null } : {}),
       })
       .select("id")
       .single();
@@ -77,8 +85,10 @@ export default function NewBuildingPage() {
       {!configured && <SetupNotice />}
 
       <BuildingForm
-        values={values}
+        values={formValues}
         onChange={setValues}
+        branches={branches}
+        branchLocked={!!lockedBranch}
         submitting={submitting}
         onSubmit={once(handleSubmit)}
         hideFloorsCount
