@@ -13801,3 +13801,101 @@ $$;
 grant execute on function crm.list_staff() to authenticated;
 
 notify pgrst, 'reload schema';
+
+-- ### 095_branch_company.sql
+-- Дочерняя компания: филиал со своим юрлицом. Галочка «Своё юрлицо» у
+-- филиала (Настройки -> Компания -> Филиалы) -- и у него свои название,
+-- логотип, директор, город, адрес, банковские реквизиты и имя отправителя
+-- SMS. Договоры, расиды, отчёты, письма и SMS по ЖК этого филиала идут от
+-- его имени; его сотрудники (и админ, выбравший его вверху) видят на сайте
+-- его логотип. Реквизиты НЕ смешиваются: у юрлица филиала пустое поле
+-- остаётся пустым, а не берётся у головной компании (иначе на договоре
+-- дочерней компании оказался бы счёт головной). Исключение -- имя
+-- отправителя SMS: не задано -- SMS уходят от имени головной.
+
+alter table crm.branches add column if not exists own_company boolean not null default false;
+alter table crm.branches add column if not exists company_name text;
+alter table crm.branches add column if not exists company_director text;
+alter table crm.branches add column if not exists company_address text;
+alter table crm.branches add column if not exists company_city text;
+alter table crm.branches add column if not exists company_bank_details text;
+alter table crm.branches add column if not exists company_logo_url text;
+alter table crm.branches add column if not exists sms_sender_name text;
+
+-- Реквизиты, от имени которых говорит филиал (null -- головная компания).
+create or replace function crm.company_profile(p_branch uuid)
+returns jsonb
+language sql
+stable
+security definer
+as $$
+  select case when b.own_company then jsonb_build_object(
+           'company_name', b.company_name,
+           'company_director', b.company_director,
+           'company_address', b.company_address,
+           'company_city', b.company_city,
+           'company_bank_details', b.company_bank_details,
+           'company_logo_url', b.company_logo_url,
+           'sms_sender_name', coalesce(nullif(btrim(b.sms_sender_name), ''), s.sms_sender_name),
+           'branch_id', b.id,
+           'own', true)
+         else jsonb_build_object(
+           'company_name', s.company_name,
+           'company_director', s.company_director,
+           'company_address', s.company_address,
+           'company_city', s.company_city,
+           'company_bank_details', s.company_bank_details,
+           'company_logo_url', s.company_logo_url,
+           'sms_sender_name', s.sms_sender_name,
+           'branch_id', null,
+           'own', false) end
+  from crm.settings s
+  left join crm.branches b on b.id = p_branch
+  where auth.uid() is null or crm.my_role() <> 'none'
+  limit 1;
+$$;
+
+-- От чьего имени документы по этому ЖК.
+create or replace function crm.building_company(p_building uuid)
+returns jsonb
+language sql
+stable
+security definer
+as $$
+  select crm.company_profile((select bu.branch_id from crm.buildings bu where bu.id = p_building));
+$$;
+
+-- Чей логотип на сайте: филиала, который сейчас на экране.
+create or replace function crm.my_company()
+returns jsonb
+language sql
+stable
+security definer
+as $$
+  select crm.company_profile(crm.my_branch());
+$$;
+
+-- Для рассылок (сервер): от чьего имени SMS по каждому договору.
+create or replace function crm.contracts_company(p_ids uuid[])
+returns table (contract_id uuid, company jsonb)
+language sql
+stable
+security definer
+as $$
+  select c.id, crm.company_profile(bu.branch_id)
+  from crm.contracts c
+  join crm.objects o on o.id = c.object_id
+  left join crm.buildings bu on bu.id = o.building_id
+  where c.id = any (p_ids);
+$$;
+
+revoke all on function crm.company_profile(uuid) from public, anon;
+revoke all on function crm.building_company(uuid) from public, anon;
+revoke all on function crm.my_company() from public, anon;
+revoke all on function crm.contracts_company(uuid[]) from public, anon, authenticated;
+grant execute on function crm.company_profile(uuid) to authenticated, service_role;
+grant execute on function crm.building_company(uuid) to authenticated, service_role;
+grant execute on function crm.my_company() to authenticated, service_role;
+grant execute on function crm.contracts_company(uuid[]) to service_role;
+
+notify pgrst, 'reload schema';

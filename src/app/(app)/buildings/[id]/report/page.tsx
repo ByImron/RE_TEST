@@ -6,7 +6,7 @@ import { BackLink } from "@/components/BackLink";
 import { PrintIcon } from "@/components/icons";
 import { createClient } from "@/lib/supabase/client";
 import { useLocale } from "@/lib/i18n/LocaleProvider";
-import { useSettings } from "@/lib/settings/SettingsProvider";
+import { useCompanySettings } from "@/lib/settings/companyProfile";
 import { printDocument } from "@/lib/print";
 import { formatCurrency, type Currency } from "@/lib/currency";
 import { formatShortDate } from "@/lib/formatDate";
@@ -72,7 +72,8 @@ const PLUM = "#5b3468";
 export default function BuildingReportPage() {
   const { t } = useLocale();
   const params = useParams<{ id: string }>();
-  const { settings } = useSettings();
+  // Under the name and logo of the legal entity that owns the building.
+  const settings = useCompanySettings(params.id);
   const [building, setBuilding] = useState<Building | null | undefined>(undefined);
   const [units, setUnits] = useState<PropertyObject[]>([]);
   const [contracts, setContracts] = useState<ContractRow[]>([]);

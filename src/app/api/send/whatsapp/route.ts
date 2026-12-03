@@ -50,7 +50,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Client has no phone on file" }, { status: 400 });
   }
 
-  const settings = await fetchSettings(callerDb);
+  const settings = await fetchSettings(callerDb, contract.object?.building_id);
   const companyName = settings.company_name || "RealEstate CRM";
   const remaining = contract.amount - contract.paid_amount;
 

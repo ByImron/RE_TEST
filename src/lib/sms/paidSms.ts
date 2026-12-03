@@ -3,6 +3,7 @@ import { smsGatewayPhone } from "@/lib/phone";
 import { sendSms } from "@/lib/sms/gateway";
 import { readSmsApiKey } from "@/lib/sms/apiKey";
 import { PAID_SMS_PRESETS, renderPaidSms } from "@/lib/sms/paidSmsText";
+import { contractCompanies } from "@/lib/sms/contractCompanies";
 
 // «Спасибо, получили» -- SMS клиенту через N минут после оплаты (блок 087).
 //
@@ -125,6 +126,8 @@ export async function processPaidSmsQueue(supabase: ServiceClient): Promise<Paid
   }
   const payments = new Map(((paymentsRes.data ?? []) as PaymentRow[]).map((p) => [p.id, p]));
   const contracts = new Map(((contractsRes.data ?? []) as unknown as ContractRow[]).map((c) => [c.id, c]));
+  // A subsidiary's clients get the SMS under its own name and sender.
+  const companies = await contractCompanies(supabase, contractIds);
 
   // Одно SMS на договор: несколько платежей подряд -- одна сумма.
   const groups = new Map<string, QueueRow[]>();
@@ -166,10 +169,13 @@ export async function processPaidSmsQueue(supabase: ServiceClient): Promise<Paid
       paidTotal: Number(contract.paid_amount ?? 0),
       remaining: Number(contract.amount ?? 0) - Number(contract.paid_amount ?? 0),
       object: contract.object?.name ?? "",
-      company: (settings.company_name as string | null) ?? "",
+      company: companies.has(contractId)
+        ? (companies.get(contractId)!.name ?? "")
+        : ((settings.company_name as string | null) ?? ""),
     });
 
-    const res = await sendSms(apiKey, settings.sms_sender_name as string, phone, text);
+    const sender = companies.get(contractId)?.sender || (settings.sms_sender_name as string);
+    const res = await sendSms(apiKey, sender, phone, text);
     if (res.ok) {
       await finish(live.map((r) => r.id), "sent", { phone, message: text });
     } else {

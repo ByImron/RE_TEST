@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { useLocale } from "@/lib/i18n/LocaleProvider";
-import { useSettings } from "@/lib/settings/SettingsProvider";
+import { useCompanySettings } from "@/lib/settings/companyProfile";
 import { receiptNumberFor } from "@/lib/contracts/receiptNumber";
 import { BackLink } from "@/components/BackLink";
 import { ReceiptDocument } from "@/components/ReceiptDocument";
@@ -30,12 +30,14 @@ type ContractWithRelations = Contract & {
 
 export default function PaymentReceiptPage() {
   const { t } = useLocale();
-  const { settings } = useSettings();
   const router = useRouter();
   const params = useParams<{ id: string; paymentId: string }>();
   const [contract, setContract] = useState<ContractWithRelations | null | undefined>(
     undefined
   );
+  // The receipt is issued by the legal entity that owns the building (a
+  // subsidiary branch prints its own name, logo and bank details).
+  const settings = useCompanySettings(contract ? (contract.object?.building_id ?? null) : undefined);
   const [payment, setPayment] = useState<ContractPayment | null | undefined>(undefined);
   const [receiptNo, setReceiptNo] = useState<number | null>(null);
   const [apartmentNumber, setApartmentNumber] = useState<number | undefined>(undefined);

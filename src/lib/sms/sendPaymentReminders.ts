@@ -2,6 +2,7 @@ import type { ServiceClient } from "@/lib/supabase/serviceClient";
 import { renderContractTemplate } from "@/lib/contracts/renderTemplate";
 import { smsGatewayPhone } from "@/lib/phone";
 import { sendSms } from "@/lib/sms/gateway";
+import { contractCompanies } from "@/lib/sms/contractCompanies";
 import { readSmsApiKey } from "@/lib/sms/apiKey";
 
 // The reminder run, in one place, so the nightly cron and the "Отправить
@@ -24,6 +25,7 @@ type DuePayment = {
   id: string;
   due_date: string;
   amount: number;
+  contract_id: string;
   contract: {
     number: string | null;
     currency: string;
@@ -95,7 +97,7 @@ export async function sendPaymentReminders(
   const todayStr = today();
 
   const select =
-    "id, due_date, amount, contract:contracts(number, currency, status, client:clients(name, phone, phone2))";
+    "id, due_date, amount, contract_id, contract:contracts(number, currency, status, client:clients(name, phone, phone2))";
 
   // Advance reminder: strictly AFTER today, up to N days out. Strictly after,
   // so a payment due today gets the day-of message below and not both at once.
@@ -126,6 +128,13 @@ export async function sendPaymentReminders(
       skipped: 0,
     };
   }
+
+  // A subsidiary's clients are reminded under its own SMS sender.
+  const senders = await contractCompanies(supabase, [
+    ...new Set(
+      [...(advanceRes.data ?? []), ...(dueRes.data ?? [])].map((p) => (p as unknown as DuePayment).contract_id)
+    ),
+  ]);
 
   let advanceSent = 0;
   let dueSent = 0;
@@ -184,7 +193,7 @@ export async function sendPaymentReminders(
         due_date: payment.due_date,
       });
 
-      const sent = await sendSms(apiKey, senderName, phone, text);
+      const sent = await sendSms(apiKey, senders.get(payment.contract_id)?.sender || senderName, phone, text);
       if (!sent.ok) {
         failed++;
         if (!firstError && sent.detail) firstError = sent.detail;

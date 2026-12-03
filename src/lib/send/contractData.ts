@@ -10,7 +10,7 @@ export type ContractSendData = {
   currency: string;
   signed_date: string | null;
   client: { name: string; phone: string | null; email: string | null } | null;
-  object: { name: string } | null;
+  object: { name: string; building_id?: string | null } | null;
 };
 
 export type PaymentSendData = {
@@ -33,7 +33,7 @@ export async function fetchContract(
   const { data } = await supabase
     .from("contracts")
     .select(
-      "id, number, amount, paid_amount, currency, signed_date, client:clients(name, phone, email), object:objects(name)"
+      "id, number, amount, paid_amount, currency, signed_date, client:clients(name, phone, email), object:objects(name, building_id)"
     )
     .eq("id", contractId)
     .maybeSingle();
@@ -52,7 +52,21 @@ export async function fetchPayment(
   return (data as unknown as PaymentSendData) ?? null;
 }
 
-export async function fetchSettings(supabase: ServiceClient): Promise<CompanySettings> {
+// The name and logo the message goes out under: those of the legal entity
+// that owns the building (a subsidiary branch has its own, block 095).
+export async function fetchSettings(
+  supabase: ServiceClient,
+  buildingId?: string | null
+): Promise<CompanySettings> {
+  const own = await supabase.rpc("building_company", { p_building: buildingId ?? null });
+  if (!own.error && own.data && typeof own.data === "object") {
+    const row = own.data as Record<string, unknown>;
+    return {
+      company_name: typeof row.company_name === "string" ? row.company_name : null,
+      company_logo_url: typeof row.company_logo_url === "string" ? row.company_logo_url : null,
+    };
+  }
+  // A database without block 095.
   const { data } = await supabase
     .from("settings")
     .select("company_name, company_logo_url")

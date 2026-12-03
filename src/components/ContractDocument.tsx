@@ -1,6 +1,6 @@
 "use client";
 
-import { useSettings } from "@/lib/settings/SettingsProvider";
+import { useCompanySettings } from "@/lib/settings/companyProfile";
 import { bareCompanyName } from "@/lib/settings/companyName";
 import { documentFont } from "@/lib/documentFont";
 import type { Currency } from "@/lib/currency";
@@ -32,6 +32,9 @@ export type ContractDocumentData = {
     floor: number | null;
     block: string | null;
     rooms: number | null;
+    // Whose requisites the contract carries: the legal entity of the
+    // building's branch (a subsidiary prints its own name, logo and bank).
+    building_id?: string | null;
     building: { name: string; address: string | null; price_per_sqm: number | null } | null;
   } | null;
 };
@@ -233,7 +236,7 @@ export function ContractDocument({
   copyLabel?: string;
   apartmentNumber?: number;
 }) {
-  const { settings } = useSettings();
+  const settings = useCompanySettings(contract.object?.building_id);
 
   // Bare name: the document supplies the legal form itself, so a stored
   // "ЧДММ «Х»" would otherwise print as "ҶДММ «ЧДММ «Х»»".
