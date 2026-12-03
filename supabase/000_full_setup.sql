@@ -5,9 +5,9 @@
 -- 2) Готового аккаунта с паролем файл НЕ создаёт (блок 090). Первый
 --    вход: Authentication -> Sign In / Providers -> Allow new users to
 --    sign up -> OFF, затем Authentication -> Users -> Add user (свой
---    e-mail и свой пароль, Auto Confirm User). Первый пользователь сам
---    становится админом (блок 027); если нет --
+--    e-mail и свой пароль, Auto Confirm User), затем здесь же:
 --        select crm.promote_to_admin('ваш@email');
+--    Автоматически админом никто не становится (блок 091).
 -- 3) Остальных сотрудников создаёте в самой программе
 --    (Настройки -> Сотрудники) или в Supabase -> Authentication.
 --
@@ -1916,62 +1916,18 @@ grant execute on function crm.public_branding() to anon, authenticated;
 -- ############################################################
 
 -- ============================================================
--- 027: первый пользователь автоматически становится админом.
+-- 027: (убрано в блоке 091) «первый пользователь = админ».
 --
--- Раньше после создания базы приходилось вручную выполнять SQL,
--- чтобы выдать первому аккаунту роль admin (курица и яйцо: админов
--- ещё нет, а роли выдаёт админ). Теперь: если в системе ещё НЕТ ни
--- одного админа, первый созданный пользователь получает роль admin
--- сам. Все последующие пользователи роли НЕ получают — их создаёт
--- админ со страницы «Сотрудники».
---
--- Безопасность: правило срабатывает только пока админов ноль, то
--- есть ровно один раз за жизнь базы. Но самостоятельную регистрацию
--- всё равно нужно держать выключенной (Authentication → Sign In /
--- Providers → Allow new users to sign up → OFF) — это правило
--- «первый = админ» и открытая регистрация вместе означали бы гонку
--- за первое место.
---
--- Файл идемпотентный — можно запускать повторно.
+-- Здесь раньше был триггер на auth.users: пока в CRM нет ни одного
+-- админа, любой новый пользователь становился админом, а при прогоне
+-- файла админом становился самый старый пользователь auth.users. Но
+-- Supabase-проект бывает общим с другими программами: тогда этот самый
+-- старый или новый пользователь -- человек из чужой программы (или
+-- зарегистрировавшийся там), и он получал полный доступ к CRM.
+-- Теперь админа назначают только явно, из SQL Editor:
+--     select crm.promote_to_admin('ваш@email');   (блок 090)
+-- Триггер и функция удаляются блоком 091. Уже выданные роли не меняются.
 -- ============================================================
-
-create or replace function crm.grant_admin_to_first_user()
-returns trigger
-language plpgsql
-security definer
-set search_path = crm, public
-as $$
-begin
-  if not exists (select 1 from crm.profiles where role = 'admin') then
-    insert into crm.profiles (id, role)
-    values (new.id, 'admin')
-    on conflict (id) do update set role = 'admin';
-  end if;
-  return new;
-end;
-$$;
-
-drop trigger if exists trg_first_user_is_admin on auth.users;
-create trigger trg_first_user_is_admin
-after insert on auth.users
-for each row execute function crm.grant_admin_to_first_user();
-
--- Если база уже существует и в ней ровно один пользователь без роли
--- (типичная картина свежей установки) — сделать его админом сейчас.
-do $$
-declare
-  v_only_user uuid;
-begin
-  if not exists (select 1 from crm.profiles where role = 'admin') then
-    select id into v_only_user from auth.users
-    order by created_at asc limit 1;
-    if v_only_user is not null then
-      insert into crm.profiles (id, role)
-      values (v_only_user, 'admin')
-      on conflict (id) do update set role = 'admin';
-    end if;
-  end if;
-end $$;
 
 -- ############################################################
 -- ### 028_staff_management_no_service_key.sql
@@ -2071,8 +2027,8 @@ grant execute on function crm.set_user_role(uuid, text) to authenticated;
 -- и при каждом прогоне снова получал роль admin. Файл открытый и
 -- запускается на каждой установке и при каждом обновлении, поэтому этот
 -- пароль знал любой, кто видел репозиторий. Теперь файл не создаёт и не
--- меняет ни одного аккаунта. Первый админ -- первый пользователь,
--- созданный в Authentication -> Users (блок 027), или
+-- меняет ни одного аккаунта. Первый админ: создать себя в
+-- Authentication -> Users, затем
 -- select crm.promote_to_admin('e-mail') (блок 090). Уже существующие
 -- аккаунты файл не трогает; найти и закрыть старый вход с известным
 -- паролем -- supabase/one_off/2026-12-03_close_default_admin_password.sql.
@@ -12262,3 +12218,21 @@ end
 $move$;
 
 notify pgrst, 'reload schema';
+
+-- ############################################################
+-- ### 091_no_automatic_first_admin.sql
+-- ############################################################
+
+-- ============================================================
+-- 091: никто не становится админом автоматически.
+--
+-- Блок 027 делал админом CRM первого нового пользователя auth.users (и
+-- самого старого -- при прогоне файла), пока в CRM нет ни одного админа.
+-- В Supabase-проекте, общем с другой программой, это человек из чужой
+-- программы. Триггер и его функция удаляются; уже выданные роли остаются
+-- как есть. Первый админ назначается явно, из SQL Editor:
+--     select crm.promote_to_admin('ваш@email');
+-- ============================================================
+
+drop trigger if exists trg_first_user_is_admin on auth.users;
+drop function if exists crm.grant_admin_to_first_user();

@@ -27,8 +27,9 @@ Next.js (App Router) · Supabase (Postgres, схема `crm`, RLS) · Tailwind �
 
 1. **База**: Supabase → SQL Editor → выполнить `supabase/000_full_setup.sql`
    (один файл — вся база). Подробности в [supabase/README.md](supabase/README.md).
-2. **Первый админ**: Authentication → Users → Add user (Auto Confirm) —
-   первый пользователь автоматически становится админом.
+2. **Первый админ**: Authentication → Users → Add user (Auto Confirm), затем
+   в SQL Editor `select crm.promote_to_admin('ваш@email');`. Автоматически
+   админом никто не становится.
 3. **Закрыть регистрацию**: Authentication → Sign In / Providers →
    Allow new users to sign up → **OFF**.
 4. **Схему `crm` открыть наружу**: Project Settings → API → Exposed schemas →

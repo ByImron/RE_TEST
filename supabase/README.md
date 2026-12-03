@@ -19,10 +19,11 @@ Supabase → **SQL Editor** → откройте [`000_full_setup.sql`](000_full
 
 После установки:
 1. **Authentication → Sign In / Providers → Allow new users to sign up → OFF.**
-2. **Authentication → Users → Add user** — первый пользователь (свой e-mail и
-   пароль, Auto Confirm); он автоматически станет админом. Готового аккаунта
-   файл не создаёт. Если админом нужно сделать другого пользователя:
-   `select crm.promote_to_admin('ваш@email');` в SQL Editor.
+2. **Authentication → Users → Add user** — свой e-mail и пароль, Auto Confirm.
+   Затем в SQL Editor: `select crm.promote_to_admin('ваш@email');`.
+   Готового аккаунта файл не создаёт и никого не делает админом сам
+   (в общем с другой программой проекте её пользователи доступа к CRM не
+   получают).
 3. Три ключа проекта → Vercel → Environment Variables → Redeploy.
 
 Базы, установленные до блока 090, могли получить админа с известным паролем
