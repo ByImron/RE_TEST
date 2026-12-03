@@ -100,7 +100,7 @@ async function readTable(supabase: ServiceClient, spec: TableSpec): Promise<Reco
   return rows;
 }
 
-async function listUsers(supabase: ServiceClient): Promise<Array<{ id: string; email: string | null }>> {
+export async function listUsers(supabase: ServiceClient): Promise<Array<{ id: string; email: string | null }>> {
   const out: Array<{ id: string; email: string | null }> = [];
   for (let page = 1; page < 100; page++) {
     const { data, error } = await supabase.auth.admin.listUsers({ page, perPage: 1000 });

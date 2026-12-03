@@ -25,6 +25,7 @@ type Preview = {
   tables: Array<{ table: string; inFile: number; now: number }>;
   ignoredTables: string[];
   missing: { blocking: Array<{ table: string; email: string | null; id: string }>; nulled: number; skippedRows: number; names: string[] };
+  accounts?: { recreate: string[]; matched: string[] };
 };
 
 const fill = (s: string, v: Record<string, string | number>) =>
@@ -342,6 +343,14 @@ export function BackupSettings({ onMessage }: { onMessage: (text: string, ok: bo
             </div>
             {preview.ignoredTables.length > 0 && (
               <p className="text-xs text-[var(--ink-4)]">{fill(b.ignored, { list: preview.ignoredTables.join(", ") })}</p>
+            )}
+            {(preview.accounts?.recreate.length ?? 0) > 0 && (
+              <p className="rounded-lg border border-[var(--border-c)] bg-[var(--surface-2)] px-3.5 py-2.5 text-sm text-[var(--ink-2)]">
+                {fill(b.accountsRecreate, { list: preview.accounts!.recreate.join(", ") })}
+              </p>
+            )}
+            {(preview.accounts?.matched.length ?? 0) > 0 && (
+              <p className="text-xs text-[var(--ink-4)]">{fill(b.accountsMatched, { list: preview.accounts!.matched.join(", ") })}</p>
             )}
             {preview.missing.nulled > 0 && <p className="text-xs text-[var(--ink-4)]">{fill(b.nulled, { n: preview.missing.nulled })}</p>}
             {preview.missing.skippedRows > 0 && (
