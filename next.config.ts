@@ -44,6 +44,17 @@ const nextConfig: NextConfig = {
           { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
         ],
       },
+      {
+        // A client's cabinet: the link itself is the key, so it must not be
+        // indexed, stored by a proxy or browser cache, or sent on as a
+        // Referer anywhere.
+        source: "/c/:path*",
+        headers: [
+          { key: "Cache-Control", value: "no-store, max-age=0" },
+          { key: "X-Robots-Tag", value: "noindex, nofollow, noarchive" },
+          { key: "Referrer-Policy", value: "no-referrer" },
+        ],
+      },
     ];
   },
 };

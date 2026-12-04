@@ -13899,3 +13899,842 @@ grant execute on function crm.my_company() to authenticated, service_role;
 grant execute on function crm.contracts_company(uuid[]) to service_role;
 
 notify pgrst, 'reload schema';
+
+-- ### 096_leases.sql
+-- Аренда, которую берём МЫ: квартиры для жильцов снесённых домов, магазины,
+-- склады, офисы. Каждый месяц платим арендодателю. (Сдаём сами -- это
+-- объекты «для аренды» и договоры с оплатой 'rent', блоки 059/060; отчёт
+-- ниже считает обе стороны.)
+--   crm.leases          -- договор аренды: что, у кого, сколько в месяц, срок;
+--   crm.lease_payments  -- график по месяцам; строки делает сама база
+--                          (crm.lease_fill), бессрочным -- на 2 месяца вперёд;
+--   crm.lease_pay       -- «Оплачено»: расход в кассе (статья «Аренда», замок
+--                          кассы 078 работает) и отметка в графике -- вместе;
+--                          или «оплачено раньше», без кассы;
+--   crm.lease_unpay     -- снять оплату вместе с расходом;
+--   crm.rent_report     -- по месяцам: начислено, оплачено, просрочено --
+--                          «мы арендуем» и «мы сдаём».
+-- Видят и правят те, кому открыты финансы (чтение / запись), в своём филиале.
+
+insert into crm.finance_categories (kind, name, code, sort)
+values ('expense', 'Аренда', 'lease_rent', 50)
+on conflict (code) do nothing;
+
+create table if not exists crm.leases (
+  id uuid primary key default gen_random_uuid(),
+  title text not null check (btrim(title) <> ''),
+  kind text not null default 'other'
+    check (kind in ('relocation', 'shop', 'office', 'warehouse', 'other')),
+  landlord text not null check (btrim(landlord) <> ''),
+  landlord_phone text,
+  address text,
+  -- для кого снято (жилец снесённого дома) -- необязательно
+  client_id uuid references crm.clients(id) on delete set null,
+  -- из-за какого ЖК (переселение) или для какого -- необязательно
+  building_id uuid references crm.buildings(id) on delete set null,
+  branch_id uuid references crm.branches(id) on delete restrict,
+  monthly_amount numeric not null check (monthly_amount > 0),
+  currency crm.currency not null default 'TJS',
+  start_date date not null,
+  end_date date,
+  pay_day smallint not null default 1 check (pay_day between 1 and 31),
+  deposit numeric check (deposit is null or deposit >= 0),
+  -- съехали раньше срока / договор закрыт
+  ended_on date,
+  notes text,
+  created_by uuid default auth.uid(),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint leases_end_after_start check (end_date is null or end_date >= start_date),
+  constraint leases_ended_after_start check (ended_on is null or ended_on >= start_date)
+);
+create index if not exists leases_building_idx on crm.leases (building_id);
+create index if not exists leases_client_idx on crm.leases (client_id);
+create index if not exists leases_branch_idx on crm.leases (branch_id);
+
+create table if not exists crm.lease_payments (
+  id uuid primary key default gen_random_uuid(),
+  lease_id uuid not null references crm.leases(id) on delete cascade,
+  -- за какой месяц: всегда 1-е число
+  period date not null check (extract(day from period) = 1),
+  due_date date not null,
+  amount numeric not null check (amount > 0),
+  paid_on date,
+  paid_by uuid,
+  finance_entry_id uuid references crm.finance_entries(id) on delete set null,
+  note text,
+  created_at timestamptz not null default now(),
+  unique (lease_id, period)
+);
+create index if not exists lease_payments_due_idx on crm.lease_payments (due_date) where paid_on is null;
+create index if not exists lease_payments_entry_idx on crm.lease_payments (finance_entry_id);
+
+drop trigger if exists leases_set_updated_at on crm.leases;
+create trigger leases_set_updated_at
+  before update on crm.leases
+  for each row execute function crm.set_updated_at();
+
+-- ---------- филиал договора: от ЖК, иначе -- филиал того, кто завёл ----------
+create or replace function crm.leases_branch()
+returns trigger
+language plpgsql
+security definer
+as $$
+begin
+  if new.building_id is not null then
+    select b.branch_id into new.branch_id from crm.buildings b where b.id = new.building_id;
+  elsif tg_op = 'INSERT' and new.branch_id is null then
+    new.branch_id := crm.my_branch();
+  end if;
+  return new;
+end;
+$$;
+revoke all on function crm.leases_branch() from public, anon, authenticated;
+drop trigger if exists leases_z_branch on crm.leases;
+create trigger leases_z_branch
+  before insert or update of building_id, branch_id on crm.leases
+  for each row execute function crm.leases_branch();
+
+-- ---------- график: месяц за месяцем ----------
+create or replace function crm.lease_due(p_period date, p_day integer)
+returns date
+language sql
+immutable
+as $$
+  select p_period + (least(p_day, extract(day from (p_period + interval '1 month - 1 day'))::integer) - 1);
+$$;
+
+create or replace function crm.lease_fill(p_lease uuid, p_reprice boolean default false)
+returns void
+language plpgsql
+security definer
+as $$
+declare
+  l crm.leases;
+  v_today date := crm.finance_today();
+  v_first date;
+  v_last date;
+begin
+  select * into l from crm.leases where id = p_lease;
+  if not found then
+    return;
+  end if;
+  v_first := date_trunc('month', l.start_date)::date;
+  v_last := date_trunc('month', coalesce(
+    least(l.end_date, l.ended_on),
+    (date_trunc('month', v_today) + interval '2 months')::date
+  ))::date;
+  -- неоплаченные месяцы вне срока уходят; оплаченные остаются как были
+  delete from crm.lease_payments p
+  where p.lease_id = l.id and p.paid_on is null and (p.period < v_first or p.period > v_last);
+  -- новый день оплаты -- у всех неоплаченных; новая цена -- с этого месяца
+  update crm.lease_payments p
+  set due_date = crm.lease_due(p.period, l.pay_day),
+      amount = case when p_reprice and p.period >= date_trunc('month', v_today)::date
+                    then l.monthly_amount else p.amount end
+  where p.lease_id = l.id and p.paid_on is null;
+  insert into crm.lease_payments (lease_id, period, due_date, amount)
+  select l.id, m::date, crm.lease_due(m::date, l.pay_day), l.monthly_amount
+  from generate_series(v_first, v_last, interval '1 month') m
+  on conflict (lease_id, period) do nothing;
+end;
+$$;
+revoke all on function crm.lease_fill(uuid, boolean) from public, anon, authenticated;
+
+create or replace function crm.leases_after_write()
+returns trigger
+language plpgsql
+security definer
+as $$
+begin
+  perform crm.lease_fill(new.id, tg_op = 'INSERT' or old.monthly_amount is distinct from new.monthly_amount);
+  return null;
+end;
+$$;
+revoke all on function crm.leases_after_write() from public, anon, authenticated;
+drop trigger if exists leases_after_write on crm.leases;
+create trigger leases_after_write
+  after insert or update of start_date, end_date, ended_on, monthly_amount, pay_day on crm.leases
+  for each row execute function crm.leases_after_write();
+
+-- Бессрочные договоры: следующие месяцы появляются сами (страница «Аренда»
+-- и фоновые задачи вызывают это раз в день; повторный вызов ничего не меняет).
+create or replace function crm.leases_extend()
+returns integer
+language plpgsql
+security definer
+as $$
+declare
+  r record;
+  n integer := 0;
+begin
+  for r in select l.id from crm.leases l where l.end_date is null and l.ended_on is null loop
+    perform crm.lease_fill(r.id, false);
+    n := n + 1;
+  end loop;
+  return n;
+end;
+$$;
+
+-- Договор с оплаченными месяцами не удаляется: их расходы в кассе остались
+-- бы без объяснения. Такой договор закрывают датой «съехали».
+create or replace function crm.leases_before_delete()
+returns trigger
+language plpgsql
+security definer
+as $$
+begin
+  if exists (select 1 from crm.lease_payments p where p.lease_id = old.id and p.paid_on is not null) then
+    raise exception 'У договора аренды есть оплаченные месяцы: закройте его датой «съехали», а не удаляйте'
+      using errcode = '23503', hint = 'lease_has_payments';
+  end if;
+  return old;
+end;
+$$;
+revoke all on function crm.leases_before_delete() from public, anon, authenticated;
+drop trigger if exists leases_before_delete on crm.leases;
+create trigger leases_before_delete
+  before delete on crm.leases
+  for each row execute function crm.leases_before_delete();
+
+-- Расход удалили в «Финансах» -- месяц снова не оплачен.
+create or replace function crm.lease_payments_entry_gone()
+returns trigger
+language plpgsql
+security definer
+as $$
+begin
+  if old.finance_entry_id is not null and new.finance_entry_id is null then
+    new.paid_on := null;
+    new.paid_by := null;
+  end if;
+  return new;
+end;
+$$;
+revoke all on function crm.lease_payments_entry_gone() from public, anon, authenticated;
+drop trigger if exists lease_payments_entry_gone on crm.lease_payments;
+create trigger lease_payments_entry_gone
+  before update on crm.lease_payments
+  for each row execute function crm.lease_payments_entry_gone();
+
+-- ---------- права ----------
+alter table crm.leases enable row level security;
+alter table crm.lease_payments enable row level security;
+revoke all on crm.leases from public, anon;
+revoke all on crm.lease_payments from public, anon, authenticated;
+grant select, insert, update, delete on crm.leases to authenticated;
+grant select on crm.lease_payments to authenticated;
+-- сумму и заметку неоплаченного месяца можно поправить руками; отметка
+-- «оплачено» -- только через crm.lease_pay (вместе с расходом в кассе)
+grant update (amount, note) on crm.lease_payments to authenticated;
+grant all on crm.leases, crm.lease_payments to service_role;
+
+drop policy if exists leases_select on crm.leases;
+create policy leases_select on crm.leases
+  for select to authenticated
+  using ((select crm.can_view_finance())
+         and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch())));
+drop policy if exists leases_write on crm.leases;
+create policy leases_write on crm.leases
+  for all to authenticated
+  using ((select crm.can_manage_finance())
+         and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch())))
+  with check ((select crm.can_manage_finance())
+              and ((select crm.my_branch()) is null or branch_id = (select crm.my_branch())));
+
+drop policy if exists lease_payments_select on crm.lease_payments;
+create policy lease_payments_select on crm.lease_payments
+  for select to authenticated
+  using (exists (select 1 from crm.leases l where l.id = lease_payments.lease_id));
+drop policy if exists lease_payments_update on crm.lease_payments;
+create policy lease_payments_update on crm.lease_payments
+  for update to authenticated
+  using (paid_on is null and (select crm.can_manage_finance())
+         and exists (select 1 from crm.leases l where l.id = lease_payments.lease_id))
+  with check (paid_on is null);
+
+-- ---------- оплата месяца ----------
+create or replace function crm.lease_pay(
+  p_payment uuid,
+  p_paid_on date default null,
+  p_amount numeric default null,
+  p_from_till boolean default true,
+  p_note text default null
+)
+returns uuid
+language plpgsql
+security definer
+as $$
+declare
+  p crm.lease_payments;
+  l crm.leases;
+  v_on date := coalesce(p_paid_on, crm.finance_today());
+  v_amount numeric;
+  v_entry uuid;
+begin
+  if not crm.can_manage_finance() then
+    raise exception 'Нет права вносить оплаты' using errcode = '42501';
+  end if;
+  select * into p from crm.lease_payments where id = p_payment for update;
+  if not found then
+    raise exception 'Месяц аренды не найден' using errcode = 'P0002';
+  end if;
+  select * into l from crm.leases where id = p.lease_id;
+  if crm.my_branch() is not null and l.branch_id is distinct from crm.my_branch() then
+    raise exception 'Этот договор аренды другого филиала' using errcode = '42501';
+  end if;
+  if p.paid_on is not null then
+    raise exception 'Этот месяц уже оплачен' using hint = 'lease_already_paid';
+  end if;
+  v_amount := coalesce(nullif(p_amount, 0), p.amount);
+  if v_amount <= 0 then
+    raise exception 'Сумма должна быть больше нуля' using errcode = '22023';
+  end if;
+  if p_from_till then
+    insert into crm.finance_entries
+      (kind, occurred_on, amount, currency, category_id, building_id, branch_id, counterparty, title, note, paid_from)
+    values
+      ('expense', v_on, v_amount, l.currency,
+       (select c.id from crm.finance_categories c where c.code = 'lease_rent'),
+       l.building_id, l.branch_id, l.landlord,
+       l.title || ' · ' || to_char(p.period, 'MM.YYYY'), p_note, 'company')
+    returning id into v_entry;
+  end if;
+  update crm.lease_payments
+  set paid_on = v_on, paid_by = auth.uid(), amount = v_amount, finance_entry_id = v_entry,
+      note = coalesce(nullif(btrim(p_note), ''), note)
+  where id = p_payment;
+  return v_entry;
+end;
+$$;
+
+create or replace function crm.lease_unpay(p_payment uuid)
+returns void
+language plpgsql
+security definer
+as $$
+declare
+  p crm.lease_payments;
+  l crm.leases;
+begin
+  if not crm.can_manage_finance() then
+    raise exception 'Нет права менять оплаты' using errcode = '42501';
+  end if;
+  select * into p from crm.lease_payments where id = p_payment for update;
+  if not found then
+    raise exception 'Месяц аренды не найден' using errcode = 'P0002';
+  end if;
+  select * into l from crm.leases where id = p.lease_id;
+  if crm.my_branch() is not null and l.branch_id is distinct from crm.my_branch() then
+    raise exception 'Этот договор аренды другого филиала' using errcode = '42501';
+  end if;
+  update crm.lease_payments set paid_on = null, paid_by = null, finance_entry_id = null where id = p_payment;
+  if p.finance_entry_id is not null then
+    delete from crm.finance_entries e where e.id = p.finance_entry_id;
+  end if;
+end;
+$$;
+
+-- ---------- отчёт: по месяцам, обе стороны ----------
+create or replace function crm.rent_report(p_from date, p_to date)
+returns table (month date, direction text, currency crm.currency, accrued numeric, paid numeric, overdue numeric, items integer)
+language sql
+stable
+as $$
+  select date_trunc('month', p.period)::date, 'in'::text, l.currency,
+         sum(p.amount),
+         coalesce(sum(p.amount) filter (where p.paid_on is not null), 0),
+         coalesce(sum(p.amount) filter (where p.paid_on is null and p.due_date < crm.finance_today()), 0),
+         count(*)::integer
+  from crm.lease_payments p
+  join crm.leases l on l.id = p.lease_id
+  where p.period between date_trunc('month', p_from)::date and p_to
+  group by 1, 3
+  union all
+  select date_trunc('month', cp.due_date)::date, 'out'::text, c.currency,
+         sum(cp.amount),
+         coalesce(sum(cp.amount) filter (where cp.paid), 0),
+         coalesce(sum(cp.amount) filter (where not cp.paid and cp.due_date < crm.finance_today()), 0),
+         count(*)::integer
+  from crm.contract_payments cp
+  join crm.contracts c on c.id = cp.contract_id
+  where c.payment_type = 'rent' and c.status <> 'cancelled'
+    and cp.due_date between date_trunc('month', p_from)::date and p_to
+  group by 1, 3
+  order by 1, 2, 3;
+$$;
+
+revoke all on function crm.lease_due(date, integer) from public, anon;
+revoke all on function crm.leases_extend() from public, anon;
+revoke all on function crm.lease_pay(uuid, date, numeric, boolean, text) from public, anon;
+revoke all on function crm.lease_unpay(uuid) from public, anon;
+revoke all on function crm.rent_report(date, date) from public, anon;
+grant execute on function crm.lease_due(date, integer) to authenticated, service_role;
+grant execute on function crm.leases_extend() to authenticated, service_role;
+grant execute on function crm.lease_pay(uuid, date, numeric, boolean, text) to authenticated, service_role;
+grant execute on function crm.lease_unpay(uuid) to authenticated, service_role;
+grant execute on function crm.rent_report(date, date) to authenticated, service_role;
+
+notify pgrst, 'reload schema';
+
+-- ############################################################
+-- ### 097_lockdown_and_client_portal.sql
+-- ############################################################
+-- 1. Без входа в программу из схемы crm не достаётся НИЧЕГО, кроме
+--    public_branding() (название и логотип для страницы входа).
+--
+--    До сих пор каждая функция crm была доступна PUBLIC (так PostgreSQL
+--    делает по умолчанию), а первые блоки выдали anon все права на таблицы.
+--    Строки прятал RLS, но одна функция, забывшая проверить auth.uid(),
+--    была бы открыта всему интернету. crm.harden_privileges() наводит этот
+--    порядок и повторяет его при каждом прогоне файла; блок, который
+--    добавит функции ПОСЛЕ этого, заканчивается тем же
+--        select crm.harden_privileges();
+--    Права сотрудников (authenticated) не меняются: что они могли вызвать,
+--    то и могут, только теперь это записано явно, а не через PUBLIC.
+create or replace function crm.harden_privileges()
+returns void
+language plpgsql
+as $$
+declare
+  r record;
+begin
+  for r in
+    select p.oid::regprocedure as sig
+    from pg_catalog.pg_proc p
+    join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'crm'
+      and p.prokind in ('f', 'p')
+      and p.proname <> 'harden_privileges'
+  loop
+    if pg_catalog.has_function_privilege('authenticated', r.sig, 'execute') then
+      execute format('grant execute on routine %s to authenticated', r.sig);
+    end if;
+    execute format('grant execute on routine %s to service_role', r.sig);
+    execute format('revoke execute on routine %s from public, anon', r.sig);
+  end loop;
+
+  -- Единственное, что видно до входа.
+  grant execute on function crm.public_branding() to anon;
+
+  -- Таблицы, представления и счётчики -- только после входа.
+  revoke all on all tables in schema crm from anon;
+  revoke all on all sequences in schema crm from anon;
+  -- Ранние блоки выдавали anon права и на БУДУЩИЕ таблицы.
+  alter default privileges in schema crm revoke all on tables from anon;
+  alter default privileges in schema crm revoke all on sequences from anon;
+
+  -- Сама эта функция -- только для владельца базы (прогон файла).
+  revoke all on function crm.harden_privileges() from public, anon, authenticated, service_role;
+end;
+$$;
+
+revoke all on function crm.harden_privileges() from public, anon, authenticated, service_role;
+
+-- Хранилище crm-media публичное: картинки (фасады, планировки, логотипы)
+-- открываются по прямой ссылке и дальше. Но ПЕРЕЧИСЛИТЬ все файлы бакета
+-- без входа больше нельзя -- раньше это разрешала политика «Public read».
+-- Прямые ссылки публичного бакета эту политику не проверяют, поэтому
+-- ничего из показанного сейчас не сломается.
+drop policy if exists "Public read crm-media" on storage.objects;
+drop policy if exists "Authenticated read crm-media" on storage.objects;
+create policy "Authenticated read crm-media" on storage.objects
+  for select to authenticated using (bucket_id = 'crm-media');
+
+-- 2. Кабинет клиента: личная ссылка + код из SMS.
+--
+--    Клиент получает ссылку /c/<токен>. Токен -- 32 случайных байта, в базе
+--    лежит только его SHA-256: утечка базы не даёт рабочих ссылок. Открыв
+--    ссылку, клиент просит код; код уходит SMS на номер из карточки клиента.
+--    Верный код -- сессия на 12 часов (cookie HttpOnly). Клиент видит ТОЛЬКО
+--    свои договоры: объект, сумму, оплачено/осталось, график и поступления
+--    (crm.portal_statement). Изменить он не может ничего.
+--
+--    Все три таблицы и все функции кабинета -- только для сервера
+--    (service_role). У браузера -- ни сотрудника, ни клиента -- к ним
+--    доступа нет: сервер сам проверяет права сотрудника (/api/portal/link).
+create table if not exists crm.client_portal_links (
+  id uuid primary key default gen_random_uuid(),
+  client_id uuid not null references crm.clients(id) on delete cascade,
+  token_hash text not null unique,
+  created_by uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now(),
+  revoked_at timestamptz,
+  last_used_at timestamptz,
+  failed_attempts integer not null default 0,
+  locked_until timestamptz
+);
+-- Одна действующая ссылка на клиента: новая отменяет старую.
+create unique index if not exists client_portal_links_one_active
+  on crm.client_portal_links (client_id) where revoked_at is null;
+
+create table if not exists crm.client_portal_codes (
+  id uuid primary key default gen_random_uuid(),
+  link_id uuid not null references crm.client_portal_links(id) on delete cascade,
+  code_hash text not null,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null,
+  attempts integer not null default 0,
+  used_at timestamptz
+);
+create index if not exists client_portal_codes_link_idx
+  on crm.client_portal_codes (link_id, created_at desc);
+
+create table if not exists crm.client_portal_sessions (
+  id uuid primary key default gen_random_uuid(),
+  link_id uuid not null references crm.client_portal_links(id) on delete cascade,
+  token_hash text not null unique,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null,
+  revoked_at timestamptz
+);
+create index if not exists client_portal_sessions_link_idx
+  on crm.client_portal_sessions (link_id);
+
+alter table crm.client_portal_links enable row level security;
+alter table crm.client_portal_codes enable row level security;
+alter table crm.client_portal_sessions enable row level security;
+-- Политик нет намеренно: RLS без политик = ни строки для anon и сотрудников.
+revoke all on table crm.client_portal_links from public, anon, authenticated;
+revoke all on table crm.client_portal_codes from public, anon, authenticated;
+revoke all on table crm.client_portal_sessions from public, anon, authenticated;
+grant all on table crm.client_portal_links to service_role;
+grant all on table crm.client_portal_codes to service_role;
+grant all on table crm.client_portal_sessions to service_role;
+
+-- От чьего имени кабинет: компания (или дочерняя фирма, блок 095), которой
+-- принадлежит дом первого договора клиента; без договоров -- филиал клиента.
+create or replace function crm.portal_company(p_client uuid)
+returns jsonb
+language sql
+stable
+security definer
+as $$
+  select crm.company_profile(coalesce(
+    (select bu.branch_id
+       from crm.contracts c
+       join crm.objects o on o.id = c.object_id
+       left join crm.buildings bu on bu.id = o.building_id
+      where c.client_id = p_client and c.status <> 'cancelled'
+      order by c.signed_date nulls last, c.created_at
+      limit 1),
+    (select cl.branch_id from crm.clients cl where cl.id = p_client)));
+$$;
+
+-- Новая ссылка (старая и её сессии гаснут). Права сотрудника проверяет
+-- сервер ДО вызова.
+create or replace function crm.portal_link_create(p_client uuid, p_token_hash text, p_actor uuid)
+returns uuid
+language plpgsql
+security definer
+as $$
+declare
+  v_id uuid;
+begin
+  if p_token_hash is null or length(p_token_hash) < 32 then
+    raise exception 'portal: bad token hash';
+  end if;
+  update crm.client_portal_sessions s
+     set revoked_at = now()
+    from crm.client_portal_links l
+   where s.link_id = l.id and l.client_id = p_client
+     and l.revoked_at is null and s.revoked_at is null;
+  update crm.client_portal_links
+     set revoked_at = now()
+   where client_id = p_client and revoked_at is null;
+  insert into crm.client_portal_links (client_id, token_hash, created_by)
+  values (p_client, p_token_hash, p_actor)
+  returning id into v_id;
+  return v_id;
+end;
+$$;
+
+create or replace function crm.portal_link_revoke(p_client uuid)
+returns integer
+language plpgsql
+security definer
+as $$
+declare
+  v_n integer;
+begin
+  update crm.client_portal_sessions s
+     set revoked_at = now()
+    from crm.client_portal_links l
+   where s.link_id = l.id and l.client_id = p_client
+     and l.revoked_at is null and s.revoked_at is null;
+  update crm.client_portal_links
+     set revoked_at = now()
+   where client_id = p_client and revoked_at is null;
+  get diagnostics v_n = row_count;
+  return v_n;
+end;
+$$;
+
+create or replace function crm.portal_link_status(p_client uuid)
+returns jsonb
+language sql
+stable
+security definer
+as $$
+  select coalesce(
+    (select jsonb_build_object(
+              'active', true,
+              'created_at', l.created_at,
+              'last_used_at', l.last_used_at,
+              'locked', coalesce(l.locked_until > now(), false))
+       from crm.client_portal_links l
+      where l.client_id = p_client and l.revoked_at is null),
+    jsonb_build_object('active', false));
+$$;
+
+-- Выдать код входа. Лимиты: не чаще раза в минуту, не больше 3 кодов за
+-- 15 минут и 10 за сутки на ссылку -- чужая рука, узнавшая ссылку, не
+-- разорит компанию на SMS. Действует только последний код.
+create or replace function crm.portal_code_issue(p_token_hash text, p_code_hash text)
+returns jsonb
+language plpgsql
+security definer
+as $$
+declare
+  l crm.client_portal_links%rowtype;
+  v_last timestamptz;
+  v_15m integer;
+  v_day integer;
+begin
+  select * into l
+    from crm.client_portal_links
+   where token_hash = p_token_hash and revoked_at is null
+   for update;
+  if not found then
+    return jsonb_build_object('status', 'invalid');
+  end if;
+  if l.locked_until > now() then
+    return jsonb_build_object('status', 'locked',
+      'wait', ceil(extract(epoch from l.locked_until - now()))::integer);
+  end if;
+
+  select max(created_at),
+         count(*) filter (where created_at > now() - interval '15 minutes'),
+         count(*) filter (where created_at > now() - interval '1 day')
+    into v_last, v_15m, v_day
+    from crm.client_portal_codes
+   where link_id = l.id and created_at > now() - interval '1 day';
+  if v_last > now() - interval '60 seconds' then
+    return jsonb_build_object('status', 'rate',
+      'wait', ceil(extract(epoch from v_last + interval '60 seconds' - now()))::integer);
+  end if;
+  if v_15m >= 3 or v_day >= 10 then
+    return jsonb_build_object('status', 'rate',
+      'wait', case when v_day >= 10 then 86400 else 900 end);
+  end if;
+
+  update crm.client_portal_codes
+     set used_at = now()
+   where link_id = l.id and used_at is null;
+  insert into crm.client_portal_codes (link_id, code_hash, expires_at)
+  values (l.id, p_code_hash, now() + interval '10 minutes');
+  return jsonb_build_object('status', 'ok', 'client_id', l.client_id);
+end;
+$$;
+
+-- Проверить код. 5 неверных попыток гасят код, 10 подряд по ссылке --
+-- блокировка на час. Верный код открывает сессию на 12 часов.
+create or replace function crm.portal_code_verify(p_token_hash text, p_code_hash text, p_session_hash text)
+returns jsonb
+language plpgsql
+security definer
+as $$
+declare
+  l crm.client_portal_links%rowtype;
+  c crm.client_portal_codes%rowtype;
+begin
+  if p_session_hash is null or length(p_session_hash) < 32 then
+    raise exception 'portal: bad session hash';
+  end if;
+  select * into l
+    from crm.client_portal_links
+   where token_hash = p_token_hash and revoked_at is null
+   for update;
+  if not found then
+    return jsonb_build_object('status', 'invalid');
+  end if;
+  if l.locked_until > now() then
+    return jsonb_build_object('status', 'locked',
+      'wait', ceil(extract(epoch from l.locked_until - now()))::integer);
+  end if;
+
+  select * into c
+    from crm.client_portal_codes
+   where link_id = l.id and used_at is null and expires_at > now()
+   order by created_at desc
+   limit 1
+   for update;
+  if not found then
+    return jsonb_build_object('status', 'expired');
+  end if;
+
+  if c.code_hash is distinct from p_code_hash then
+    update crm.client_portal_codes
+       set attempts = attempts + 1,
+           used_at = case when attempts + 1 >= 5 then now() else used_at end
+     where id = c.id;
+    update crm.client_portal_links
+       set failed_attempts = case when failed_attempts + 1 >= 10 then 0 else failed_attempts + 1 end,
+           locked_until = case when failed_attempts + 1 >= 10 then now() + interval '1 hour' else locked_until end
+     where id = l.id;
+    return jsonb_build_object('status', 'wrong',
+      'left', greatest(0, 4 - c.attempts));
+  end if;
+
+  update crm.client_portal_codes set used_at = now() where id = c.id;
+  update crm.client_portal_links
+     set failed_attempts = 0, locked_until = null, last_used_at = now()
+   where id = l.id;
+  insert into crm.client_portal_sessions (link_id, token_hash, expires_at)
+  values (l.id, p_session_hash, now() + interval '12 hours');
+  return jsonb_build_object('status', 'ok');
+end;
+$$;
+
+-- Чей это кабинет: сессия жива, ссылка не отозвана и это ТА ЖЕ ссылка.
+create or replace function crm.portal_session_client(p_session_hash text, p_token_hash text)
+returns uuid
+language plpgsql
+security definer
+as $$
+declare
+  v_link uuid;
+  v_client uuid;
+begin
+  select l.id, l.client_id into v_link, v_client
+    from crm.client_portal_sessions s
+    join crm.client_portal_links l on l.id = s.link_id
+   where s.token_hash = p_session_hash
+     and s.revoked_at is null
+     and s.expires_at > now()
+     and l.revoked_at is null
+     and l.token_hash = p_token_hash;
+  if v_link is not null then
+    update crm.client_portal_links set last_used_at = now() where id = v_link;
+  end if;
+  return v_client;
+end;
+$$;
+
+create or replace function crm.portal_session_end(p_session_hash text)
+returns void
+language sql
+security definer
+as $$
+  update crm.client_portal_sessions
+     set revoked_at = now()
+   where token_hash = p_session_hash and revoked_at is null;
+$$;
+
+-- Старые коды и сессии (раз в сутки из /api/cron/tick).
+create or replace function crm.portal_cleanup()
+returns void
+language sql
+security definer
+as $$
+  delete from crm.client_portal_codes where created_at < now() - interval '2 days';
+  delete from crm.client_portal_sessions
+   where expires_at < now() - interval '2 days'
+      or revoked_at < now() - interval '2 days';
+$$;
+
+-- ВСЁ, что видит клиент. Ровно эти поля и ничего больше: ни паспорта, ни
+-- заметок, ни сотрудников, ни чужих договоров, ни внутренних id.
+-- Черновики и отменённые договоры не показываются.
+create or replace function crm.portal_statement(p_client uuid)
+returns jsonb
+language sql
+stable
+security definer
+as $$
+  with cs as (
+    select c.id, c.number, c.signed_date, c.status, c.payment_type, c.currency,
+           c.amount, c.paid_amount, c.created_at,
+           o.name as object_name, o.floor, o.rooms, o.area, o.block,
+           bu.name as building_name, bu.address as building_address, bu.branch_id
+      from crm.contracts c
+      join crm.objects o on o.id = c.object_id
+      left join crm.buildings bu on bu.id = o.building_id
+     where c.client_id = p_client
+       and c.status in ('active', 'completed')
+  )
+  select jsonb_build_object(
+    'client', (select cl.name from crm.clients cl where cl.id = p_client),
+    'company', (select jsonb_build_object(
+                  'name', p ->> 'company_name',
+                  'logo', p ->> 'company_logo_url',
+                  'address', p ->> 'company_address',
+                  'city', p ->> 'company_city')
+                  from (select crm.portal_company(p_client) as p) x),
+    'today', crm.finance_today(),
+    'contracts', coalesce((
+      select jsonb_agg(jsonb_build_object(
+               'number', cs.number,
+               'signed_date', cs.signed_date,
+               'status', cs.status,
+               'payment_type', cs.payment_type,
+               'currency', cs.currency,
+               'amount', cs.amount,
+               'paid', cs.paid_amount,
+               'remaining', greatest(cs.amount - cs.paid_amount, 0),
+               'overdue', (select coalesce(sum(oi.unpaid_amount), 0)
+                             from crm.overdue_installments oi
+                            where oi.contract_id = cs.id
+                              and oi.due_date < crm.finance_today()),
+               'company', crm.company_profile(cs.branch_id) ->> 'company_name',
+               'object', jsonb_build_object(
+                 'name', cs.object_name,
+                 'building', cs.building_name,
+                 'address', cs.building_address,
+                 'floor', cs.floor,
+                 'rooms', cs.rooms,
+                 'area', cs.area,
+                 'block', cs.block),
+               'schedule', coalesce((
+                 select jsonb_agg(jsonb_build_object(
+                          'date', oi.due_date,
+                          'amount', oi.scheduled_amount,
+                          'left', oi.unpaid_amount)
+                        order by oi.due_date, oi.payment_id)
+                   from crm.overdue_installments oi
+                  where oi.contract_id = cs.id), '[]'::jsonb),
+               'receipts', coalesce((
+                 select jsonb_agg(jsonb_build_object(
+                          'date', coalesce(p.paid_date, p.due_date),
+                          'amount', p.amount)
+                        order by coalesce(p.paid_date, p.due_date), p.created_at)
+                   from crm.contract_payments p
+                  where p.contract_id = cs.id and p.paid), '[]'::jsonb))
+             order by cs.signed_date nulls last, cs.created_at)
+        from cs), '[]'::jsonb));
+$$;
+
+do $$
+declare
+  f text;
+begin
+  foreach f in array array[
+    'crm.portal_company(uuid)',
+    'crm.portal_link_create(uuid, text, uuid)',
+    'crm.portal_link_revoke(uuid)',
+    'crm.portal_link_status(uuid)',
+    'crm.portal_code_issue(text, text)',
+    'crm.portal_code_verify(text, text, text)',
+    'crm.portal_session_client(text, text)',
+    'crm.portal_session_end(text)',
+    'crm.portal_cleanup()',
+    'crm.portal_statement(uuid)'
+  ] loop
+    execute format('revoke all on function %s from public, anon, authenticated', f);
+    execute format('grant execute on function %s to service_role', f);
+  end loop;
+end $$;
+
+select crm.harden_privileges();
+
+notify pgrst, 'reload schema';

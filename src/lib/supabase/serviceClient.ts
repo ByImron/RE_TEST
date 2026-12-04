@@ -22,7 +22,9 @@ export function missingServiceEnv(): string {
   const missing: string[] = [];
   if (!process.env.NEXT_PUBLIC_SUPABASE_URL) missing.push("NEXT_PUBLIC_SUPABASE_URL");
   if (!process.env.SUPABASE_SERVICE_ROLE_KEY) missing.push("SUPABASE_SERVICE_ROLE_KEY");
-  return `Не задана переменная окружения ${missing.join(" и ")} на сервере (Vercel → Project Settings → Environment Variables). Без неё создание аккаунтов невозможно.`;
+  // The UI recognises the variable name and shows step-by-step help
+  // (components/settings/ServiceKeyNotice.tsx).
+  return `Не задана переменная ${missing.join(" и ")} на сервере (Cloudflare: Workers & Pages → проект → Settings → Variables and Secrets; Vercel: Project Settings → Environment Variables). Без неё не работают Telegram, SMS-рассылка, бэкап и создание сотрудников.`;
 }
 
 // Two-factor sign-in (block 093): has this session entered the code, if it
@@ -126,13 +128,13 @@ function serviceKeyFormatHint(): string | null {
     // The single most specific mistake to catch: the two keys sit side by
     // side on the same Supabase page, and only one letter (a "publishable"
     // vs "secret") tells them apart.
-    return "SUPABASE_SERVICE_ROLE_KEY на Vercel начинается с sb_publishable_ -- это ПУБЛИЧНЫЙ (anon) ключ, вставленный не в то поле. Нужен ключ, начинающийся с sb_secret_, из той же страницы Project Settings → API Keys.";
+    return "SUPABASE_SERVICE_ROLE_KEY на сервере начинается с sb_publishable_ -- это ПУБЛИЧНЫЙ (anon) ключ, вставленный не в то поле. Нужен ключ, начинающийся с sb_secret_, из той же страницы Project Settings → API Keys.";
   }
   if (serviceKey.startsWith("sb_secret_")) {
     return null; // Right shape -- if it still fails, it really is the wrong project or a stale value.
   }
   if (projectIsOnNewKeys && (serviceKey.startsWith("eyJ") || serviceKey.includes("."))) {
-    return "Этот проект уже выдаёт ключи нового формата (sb_publishable_.../sb_secret_...), а SUPABASE_SERVICE_ROLE_KEY на Vercel — старый JWT-ключ. Supabase мог отключить старые ключи после перехода на новые, и тогда даже правильный старый ключ перестаёт работать. Возьмите ключ, начинающийся с sb_secret_, из Project Settings → API Keys.";
+    return "Этот проект уже выдаёт ключи нового формата (sb_publishable_.../sb_secret_...), а SUPABASE_SERVICE_ROLE_KEY на сервере — старый JWT-ключ. Supabase мог отключить старые ключи после перехода на новые, и тогда даже правильный старый ключ перестаёт работать. Возьмите ключ, начинающийся с sb_secret_, из Project Settings → API Keys.";
   }
   return null;
 }
@@ -149,7 +151,7 @@ export function adminErrorMessage(check: Awaited<ReturnType<typeof checkAdmin>>)
       return "Сессия не передана. Выйдите из программы и войдите заново.";
     case "bad-token": {
       const formatHint = serviceKeyFormatHint();
-      const generic = `SUPABASE_SERVICE_ROLE_KEY на Vercel взят из ДРУГОГО проекта Supabase — он должен быть из того же проекта, что и NEXT_PUBLIC_SUPABASE_URL. Скопируйте правильный ключ именно из этого проекта (Project Settings → API Keys) и сделайте Redeploy.`;
+      const generic = `SUPABASE_SERVICE_ROLE_KEY на сервере взят из ДРУГОГО проекта Supabase — он должен быть из того же проекта, что и NEXT_PUBLIC_SUPABASE_URL. Скопируйте правильный ключ именно из этого проекта (Project Settings → API Keys) и разверните сайт заново (Cloudflare: Deploy, Vercel: Redeploy).`;
       return `Сервер не смог проверить вашу сессию (${check.detail ?? "нет деталей"}). ${formatHint ?? `Чаще всего это значит, что ${generic}`}`;
     }
     case "no-profile":

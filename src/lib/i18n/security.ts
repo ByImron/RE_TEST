@@ -118,7 +118,7 @@ export const serverRu = {
   testOk: "Почта отвечает: сервер, логин и пароль верные",
   testFail: "Почта не отвечает: {error}",
   tgTitle: "Telegram-бот",
-  tgHint: "Токен выдаёт @BotFather (команда /newbot). После сохранения — вкладка Telegram: подключить бота к сайту и пригласить сотрудников.",
+  tgHint: "Токен выдаёт @BotFather (команда /newbot). После сохранения бот сам подключится к сайту, а фоновые задачи включатся сами. Останется в Telegram нажать «Получать отчёты мне».",
   tgToken: "Токен бота",
   backupTitle: "Пароль бэкапа",
   backupHint: "Им шифруется ночной архив. Запишите его в надёжном месте: без него архив не открыть, а в письмах его нет.",
@@ -132,6 +132,18 @@ export const serverRu = {
   save: "Сохранить",
   saving: "Сохраняю…",
   saved: "Сохранено",
+  keyTitle: "Серверу не хватает ключа Supabase",
+  keyText:
+    "Без секретного ключа на сервере не работают отчёты в Telegram, SMS-рассылка, бэкап и создание сотрудников. Добавить его нужно один раз:",
+  keySteps: [
+    "Supabase → Project Settings → API Keys → ключ service_role (или Secret key «sb_secret_…») → Reveal → скопировать.",
+    "Cloudflare → Workers & Pages → проект сайта → Settings → Variables and Secrets → Add.",
+    "Type: Secret, Variable name: SUPABASE_SERVICE_ROLE_KEY, Value: вставить ключ → Deploy (или Save and deploy).",
+    "Обновить эту страницу: бот подключится и фоновые задачи включатся сами.",
+  ],
+  keyOther: "На другом хостинге — та же переменная в его настройках окружения (Vercel: Project Settings → Environment Variables, затем Redeploy).",
+  autoScheduler: "Фоновые задачи включены автоматически",
+  autoWebhook: "Бот подключён к сайту автоматически",
 };
 
 export const serverTj: typeof serverRu = {
@@ -168,7 +180,7 @@ export const serverTj: typeof serverRu = {
   testOk: "Почта ҷавоб медиҳад: сервер, логин ва парол дурустанд",
   testFail: "Почта ҷавоб намедиҳад: {error}",
   tgTitle: "Telegram-бот",
-  tgHint: "Токенро @BotFather медиҳад (фармони /newbot). Пас аз нигоҳ доштан — ҷадвали Telegram: ботро ба сайт пайваст кунед ва кормандонро даъват кунед.",
+  tgHint: "Токенро @BotFather медиҳад (фармони /newbot). Пас аз нигоҳ доштан бот худаш ба сайт пайваст мешавад ва корҳои заминавӣ худашон фаъол мешаванд. Дар Telegram танҳо «Ҳисоботро ба ман фиристед»-ро пахш кунед.",
   tgToken: "Токени бот",
   backupTitle: "Пароли нусхаи эҳтиётӣ",
   backupHint: "Бо он бойгонии шабона рамзгузорӣ мешавад. Онро дар ҷои боэътимод нависед: бе он бойгониро кушодан мумкин нест, дар мактубҳо он нест.",
@@ -182,4 +194,16 @@ export const serverTj: typeof serverRu = {
   save: "Нигоҳ доштан",
   saving: "Нигоҳ дошта истодааст…",
   saved: "Нигоҳ дошта шуд",
+  keyTitle: "Ба сервер калиди Supabase намерасад",
+  keyText:
+    "Бе калиди махфӣ дар сервер ҳисоботҳо ба Telegram, ирсоли SMS, нусхаи эҳтиётӣ ва сохтани кормандон кор намекунанд. Онро як бор илова кардан лозим аст:",
+  keySteps: [
+    "Supabase → Project Settings → API Keys → калиди service_role (ё Secret key «sb_secret_…») → Reveal → нусха бардоред.",
+    "Cloudflare → Workers & Pages → лоиҳаи сайт → Settings → Variables and Secrets → Add.",
+    "Type: Secret, Variable name: SUPABASE_SERVICE_ROLE_KEY, Value: калидро гузоред → Deploy (ё Save and deploy).",
+    "Ин саҳифаро нав кунед: бот пайваст мешавад ва корҳои заминавӣ худашон фаъол мешаванд.",
+  ],
+  keyOther: "Дар хостинги дигар — ҳамин тағйирёбанда дар танзимоти муҳити он (Vercel: Project Settings → Environment Variables, баъд Redeploy).",
+  autoScheduler: "Корҳои заминавӣ худкор фаъол шуданд",
+  autoWebhook: "Бот худкор ба сайт пайваст шуд",
 };

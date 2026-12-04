@@ -29,6 +29,8 @@ import { STATUS_HUES } from "@/components/charts/palette";
 import { OBJECT_TYPES, type ObjectStatus, type ObjectType, type PropertyObject } from "@/lib/objects/types";
 import type { UnitContractInfo } from "@/components/ShakhmatkaGrid";
 import { PageTitle } from "@/components/PageTitle";
+import { LeasesPanel } from "@/components/leases/LeasesPanel";
+import { RentReport } from "@/components/leases/RentReport";
 
 type RentalUnit = PropertyObject & { building: { name: string } | null };
 
@@ -44,7 +46,10 @@ export default function RentalsPage() {
   const { t } = useLocale();
   const once = useSingleFlight();
   const { role } = useRole();
-  const { canWriteSales } = useAccess();
+  const { canWriteSales, canViewFinance } = useAccess();
+  // «Мы сдаём» (units + rent contracts), «Мы арендуем» (block 096) and the
+  // report of both -- the last two only for those who see the money.
+  const [view, setView] = useState<"out" | "in" | "report">("out");
   const confirm = useConfirm();
   const pathname = usePathname();
   const configured = isSupabaseConfigured();
@@ -176,12 +181,45 @@ export default function RentalsPage() {
     statusFilter !== "all"
       ? [{ key: "status", label: t.objects.statuses[statusFilter], onRemove: clearAllFilters }]
       : [];
-  return (
-    <div className="flex flex-col gap-5">
+  const header = (
+    <div className="flex flex-col gap-3">
       <div>
         <PageTitle>{t.buildings.rental.title}</PageTitle>
-        <p className="text-sm text-[var(--ink-4)]">{t.buildings.rental.subtitle}</p>
+        {view === "out" && <p className="text-sm text-[var(--ink-4)]">{t.buildings.rental.subtitle}</p>}
       </div>
+      {canViewFinance && (
+        <div role="tablist" className="flex flex-wrap gap-1 rounded-xl border border-[var(--border-c)] bg-[var(--surface-1)] p-1 sm:self-start">
+          {(["out", "in", "report"] as const).map((id) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={view === id}
+              onClick={() => setView(id)}
+              className={`rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors ${
+                view === id ? "bg-[#18181b] text-[var(--accent-yellow)]" : "text-[var(--ink-3)] hover:bg-[var(--surface-2)]"
+              }`}
+            >
+              {id === "out" ? t.leases.tabOut : id === "in" ? t.leases.tabIn : t.leases.tabReport}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
+  if (canViewFinance && view !== "out") {
+    return (
+      <div className="flex flex-col gap-5">
+        {header}
+        {view === "in" ? <LeasesPanel /> : <RentReport />}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-5">
+      {header}
 
       {!configured && <SetupNotice />}
 

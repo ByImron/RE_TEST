@@ -5,6 +5,7 @@ import { createClient } from "@/lib/supabase/client";
 import { useLocale } from "@/lib/i18n/LocaleProvider";
 import { CalendarIcon, MailIcon, UsersIcon } from "@/components/icons";
 import { Field, SettingsCard } from "@/components/settings/SettingsParts";
+import { ServerError } from "@/components/settings/ServiceKeyNotice";
 
 const FIELD_CLASS =
   "h-10 w-full rounded-lg border border-[var(--field-border)] bg-[var(--field-bg)] px-3 text-sm text-[var(--ink-1)] transition-colors";
@@ -56,8 +57,14 @@ async function api<T>(body: Record<string, unknown>): Promise<{ ok: boolean; dat
 
 // Настройки -> Telegram: бот, расписание, кто получает отчёты.
 export function TelegramSettings({ onMessage }: { onMessage: (text: string, ok: boolean) => void }) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const g = t.settings.telegram;
+  const [me, setMe] = useState<string | null>(null);
+  useEffect(() => {
+    void createClient()
+      .auth.getUser()
+      .then(({ data }) => setMe(data.user?.id ?? null));
+  }, []);
   const [status, setStatus] = useState<Status | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -139,7 +146,7 @@ export function TelegramSettings({ onMessage }: { onMessage: (text: string, ok: 
   if (loadError) {
     return (
       <SettingsCard title={g.title} hint={g.hint} icon={<MailIcon />}>
-        <p className="text-sm text-[var(--danger,#dc2626)]">{loadError}</p>
+        <ServerError message={loadError} />
       </SettingsCard>
     );
   }
@@ -150,6 +157,14 @@ export function TelegramSettings({ onMessage }: { onMessage: (text: string, ok: 
       </SettingsCard>
     );
   }
+
+  // One tap for the admin: a personal link, Start in Telegram, done.
+  const subscribed = !!me && status.recipients.some((r) => r.user_id === me && r.active);
+  const subscribeMe = async () => {
+    if (!me) return;
+    const r = await run({ action: "link", userId: me, lang: locale, morning: true, evening: true, backup: true });
+    if (r.ok && r.data.url) window.open(r.data.url, "_blank", "noopener");
+  };
 
   const roleName = (role: string) => (role === "admin" ? g.roleAdmin : g.roleDirector);
   const timesDirty = morning !== savedTimes.morning || evening !== savedTimes.evening;
@@ -177,6 +192,20 @@ export function TelegramSettings({ onMessage }: { onMessage: (text: string, ok: 
                 )}
               </div>
             </div>
+            {status.webhookOk && (
+              <div className="flex flex-col items-start gap-1">
+                {subscribed ? (
+                  <span className="text-sm font-medium text-[var(--wash-emerald-ink)]">{g.selfSubscribed}</span>
+                ) : (
+                  <>
+                    <button type="button" disabled={busy || !me} className="btn btn-primary btn-sm" onClick={() => void subscribeMe()}>
+                      {g.selfSubscribe}
+                    </button>
+                    <span className="text-xs text-[var(--ink-5)]">{g.selfSubscribeHint}</span>
+                  </>
+                )}
+              </div>
+            )}
             <button
               type="button"
               disabled={busy}

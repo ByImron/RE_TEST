@@ -21,6 +21,7 @@ import { useConfirm } from "@/components/ConfirmDialog";
 import { HomeIcon, PencilIcon, TagIcon } from "@/components/icons";
 import { ContractCardHead, ContractFacts } from "@/components/ContractCardParts";
 import { Toast, type ToastType } from "@/components/Toast";
+import { ClientPortalCard } from "@/components/clients/ClientPortalCard";
 import { formatCurrency } from "@/lib/currency";
 import { MoneyPairValue, type MoneyPair } from "@/components/MoneyPairValue";
 import { CONTRACT_STATUS_COLORS } from "@/lib/contracts/format";
@@ -584,6 +585,9 @@ export default function ClientDetailPage() {
               />
             )}
           </div>
+
+          {/* The client's own read-only cabinet: link + SMS code (block 097). */}
+          <ClientPortalCard clientId={client.id} phone={client.phone || client.phone2 || null} canWrite={canWriteSales} />
 
           {/* Purchases: every apartment this client bought, each an
               expandable card. Opening one reveals the same cash desk

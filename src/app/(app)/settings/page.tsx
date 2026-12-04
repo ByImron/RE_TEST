@@ -19,6 +19,7 @@ import { TwoFactorPolicy } from "@/components/security/TwoFactorPolicy";
 import { TwoFactorCard } from "@/components/security/TwoFactorCard";
 import { ServerSettings } from "@/components/settings/ServerSettings";
 import { BranchesCard } from "@/components/branches/BranchesCard";
+import { SmsAutoBar } from "@/components/settings/SmsAutoBar";
 import {
   ArrowUpRightIcon,
   BuildingIcon,
@@ -40,6 +41,7 @@ import {
   SettingsCard,
   SettingsNav,
   type SettingsTab,
+  CollapsibleSection,
 } from "@/components/settings/SettingsParts";
 import type { SettingsInput } from "@/lib/settings/types";
 import { PageTitle } from "@/components/PageTitle";
@@ -64,7 +66,9 @@ const PAYMENT_SMS_PLACEHOLDERS = [
 const TASK_SMS_PLACEHOLDERS = ["assignee", "title", "due_date"];
 
 type TabId = "company" | "appearance" | "menu" | "sms" | "telegram" | "finance" | "access" | "server" | "data";
-const TAB_IDS: TabId[] = ["company", "appearance", "menu", "sms", "telegram", "finance", "access", "server", "data"];
+const TAB_IDS: TabId[] = ["company", "appearance", "sms", "finance", "access", "server", "data"];
+// Old links: the menu now lives under «Внешний вид», Telegram under «SMS и Telegram».
+const TAB_ALIASES: Partial<Record<string, TabId>> = { menu: "appearance", telegram: "sms" };
 
 const EMPTY: SettingsInput = {
   sms_provider: "",
@@ -222,7 +226,10 @@ function SettingsView() {
   // The open section lives in the URL (?tab=sms), so a reload or a shared link
   // lands in the same place.
   const requested = searchParams.get("tab");
-  const tab: TabId = TAB_IDS.includes(requested as TabId) ? (requested as TabId) : "company";
+  const tab: TabId = TAB_IDS.includes(requested as TabId)
+    ? (requested as TabId)
+    : (TAB_ALIASES[requested ?? ""] ?? "company");
+  const [smsVersion, setSmsVersion] = useState(0);
   const setTab = (id: TabId) => router.replace(`${pathname}?tab=${id}`, { scroll: false });
 
   const [values, setValues] = useState<SettingsInput>(EMPTY);
@@ -419,9 +426,7 @@ function SettingsView() {
   const tabs: SettingsTab<TabId>[] = [
     { id: "company", label: t.settings.tabs.company, hint: t.settings.tabs.companyHint, icon: <BuildingIcon /> },
     { id: "appearance", label: t.settings.tabs.appearance, hint: t.settings.tabs.appearanceHint, icon: <PaletteIcon /> },
-    { id: "menu", label: t.settings.tabs.menu, hint: t.settings.tabs.menuHint, icon: <ListIcon /> },
-    { id: "sms", label: t.settings.tabs.sms, hint: t.settings.tabs.smsHint, icon: <MailIcon /> },
-    { id: "telegram", label: t.settings.tabs.telegram, hint: t.settings.tabs.telegramHint, icon: <ArrowUpRightIcon /> },
+    { id: "sms", label: t.settings.tabs.notify, hint: t.settings.tabs.notifyHint, icon: <MailIcon /> },
     { id: "finance", label: t.settings.tabs.finance, hint: t.settings.tabs.financeHint, icon: <WalletIcon /> },
     { id: "access", label: t.settings.tabs.access, hint: t.settings.tabs.accessHint, icon: <ShieldIcon /> },
     { id: "server", label: t.server.tab, hint: t.server.tabHint, icon: <MailIcon /> },
@@ -517,6 +522,7 @@ function SettingsView() {
 
           {/* ------------------------------------------------ appearance */}
           {tab === "appearance" && (
+            <>
             <SettingsCard
               title={t.settings.appearance.title}
               hint={t.settings.appearance.hint}
@@ -595,11 +601,27 @@ function SettingsView() {
                 </p>
               </div>
             </SettingsCard>
+            {/* The side menu sits with the look of the app (was its own tab). */}
+            <SettingsCard title={t.settings.menu.title} hint={t.settings.menu.hint} icon={<ListIcon />}>
+              <NavVisibility />
+            </SettingsCard>
+            </>
           )}
 
-          {/* ------------------------------------------------ sms */}
+          {/* ------------------------------------------------ sms + telegram */}
           {tab === "sms" && (
             <>
+              <SmsAutoBar
+                onMessage={(text, ok) => setToast({ message: text, type: ok ? "success" : "error" })}
+                onChanged={() => setSmsVersion((v) => v + 1)}
+              />
+              <CollapsibleSection
+                key={smsVersion}
+                title={t.settings.tabs.smsSection}
+                hint={t.settings.tabs.smsHint}
+                icon={<MailIcon />}
+                defaultOpen={smsVersion > 0}
+              >
               <SettingsCard
                 title={t.settings.sms.connectionSection}
                 hint={t.settings.sms.hint}
@@ -733,21 +755,19 @@ function SettingsView() {
                   onMessage={(text, ok) => setToast({ message: text, type: ok ? "success" : "error" })}
                 />
               </SettingsCard>
+              </CollapsibleSection>
+              <CollapsibleSection
+                title={t.settings.tabs.telegram}
+                hint={t.settings.tabs.telegramHint}
+                icon={<ArrowUpRightIcon />}
+                defaultOpen={requested === "telegram"}
+              >
+                <TelegramSettings onMessage={(text, ok) => setToast({ message: text, type: ok ? "success" : "error" })} />
+              </CollapsibleSection>
             </>
           )}
 
           {/* ------------------------------------------------ access */}
-          {/* ------------------------------------------------ telegram */}
-          {tab === "telegram" && (
-            <TelegramSettings onMessage={(text, ok) => setToast({ message: text, type: ok ? "success" : "error" })} />
-          )}
-
-          {/* ------------------------------------------------ menu */}
-          {tab === "menu" && (
-            <SettingsCard title={t.settings.menu.title} hint={t.settings.menu.hint} icon={<ListIcon />}>
-              <NavVisibility />
-            </SettingsCard>
-          )}
 
           {/* ------------------------------------------------ finance */}
           {tab === "finance" && (

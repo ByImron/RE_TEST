@@ -8,6 +8,8 @@ export function ServiceWorkerRegistrar() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     if (!("serviceWorker" in navigator)) return;
+    // A client opening their cabinet (/c/...) is not installing the CRM.
+    if (window.location.pathname.startsWith("/c/")) return;
     // Registering from localhost or https only -- the API is unavailable on
     // plain http anyway, so guard rather than throw in the console.
     if (window.location.protocol !== "https:" && window.location.hostname !== "localhost") {

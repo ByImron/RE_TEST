@@ -13,6 +13,7 @@ import {
   type ConfigKey,
 } from "@/lib/serverConfig";
 import type { ServiceClient } from "@/lib/supabase/serviceClient";
+import { ensureAutomation, siteOrigin } from "@/lib/jobs/automation";
 
 export const dynamic = "force-dynamic";
 
@@ -66,11 +67,17 @@ export async function POST(request: Request) {
 
   try {
     switch (body.action) {
-      case "status":
-        return NextResponse.json(await status(supabase));
+      // Opening the page or saving switches on whatever can run by itself
+      // now: background jobs, the bot's webhook (lib/jobs/automation).
+      case "status": {
+        const auto = await ensureAutomation(supabase, siteOrigin(request));
+        return NextResponse.json({ ...(await status(supabase)), auto });
+      }
       case "save": {
         await saveServerConfig(supabase, body.values ?? {});
-        return NextResponse.json(await status(supabase));
+        await loadServerConfig(supabase);
+        const auto = await ensureAutomation(supabase, siteOrigin(request));
+        return NextResponse.json({ ...(await status(supabase)), auto });
       }
       case "scheduler": {
         const url = (body.url ?? "").trim() || new URL(request.url).origin;

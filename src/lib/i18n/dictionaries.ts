@@ -1,5 +1,7 @@
 import { securityRu, securityTj, serverRu, serverTj } from "@/lib/i18n/security";
 import { branchesRu, branchesTj } from "@/lib/i18n/branches";
+import { leasesRu, leasesTj } from "@/lib/i18n/leases";
+import { portalRu, portalTj } from "@/lib/i18n/portal";
 
 export const locales = ["ru", "tj"] as const;
 export type Locale = (typeof locales)[number];
@@ -9,6 +11,8 @@ export const dictionaries = {
     security: securityRu,
     server: serverRu,
     branches: branchesRu,
+    leases: leasesRu,
+    portal: portalRu,
     appName: "RealEstate CRM",
     access: {
       pendingTitle: "Доступ не выдан",
@@ -914,6 +918,10 @@ export const dictionaries = {
         testSend: "Отправить",
         testSending: "Отправка…",
         testSuccess: "Тестовое SMS отправлено",
+        autoOn: "SMS клиентам уходят сами: напоминания о платежах каждый день в 10:00 и «спасибо за оплату» после каждой оплаты.",
+        autoOff: "Автоматическая отправка SMS клиентам выключена.",
+        autoEnable: "Включить всё автоматически",
+        autoEnabled: "SMS клиентам теперь уходят автоматически",
         testNoPhone: "Укажите номер телефона",
         start: "Запустить рассылку",
         stop: "Остановить",
@@ -991,6 +999,9 @@ export const dictionaries = {
         hint: "Утренняя сводка руководителю, итоги дня вечером и статус ночного бэкапа. Получать могут только админ и директор.",
         botTitle: "Бот",
         noToken: "Не задан токен бота. Создайте бота у @BotFather и вставьте токен: Настройки → Подключения → Telegram-бот.",
+        selfSubscribe: "Получать отчёты мне в Telegram",
+        selfSubscribeHint: "Откроется бот — нажмите Start. Утренний отчёт и итоги дня будут приходить сами.",
+        selfSubscribed: "Вы получаете отчёты в Telegram",
         bot: "Бот: @{name}",
         webhookOk: "Бот подключён к этому сайту",
         webhookOff: "Бот ещё не направлен на этот сайт",
@@ -1106,9 +1117,12 @@ export const dictionaries = {
         company: "Компания",
         companyHint: "Реквизиты и логотип",
         appearance: "Внешний вид",
-        appearanceHint: "Тема и узор",
+        appearanceHint: "Тема, узор и разделы меню",
         sms: "SMS",
         smsHint: "Напоминания клиентам",
+        notify: "SMS и Telegram",
+        notifyHint: "Клиентам и руководителю",
+        smsSection: "SMS клиентам",
         access: "Доступ",
         accessHint: "Сотрудники, пароль, журнал",
         data: "Данные",
@@ -1195,6 +1209,10 @@ export const dictionaries = {
       // /api/sms/broadcast) -- one row per whole campaign, not per
       // recipient, with the counts as ordinary detail fields below.
       actionSmsBroadcast: "Рассылка",
+      // Кабинет клиента (block 097): link made / taken away / sent by SMS.
+      actionPortalLink: "Ссылка в кабинет",
+      actionPortalRevoke: "Кабинет отключён",
+      actionPortalSms: "Ссылка по SMS",
       reasonNoPhone: "нет номера телефона",
       reasonGatewayError: "шлюз отклонил",
       entityTypes: {
@@ -1618,6 +1636,8 @@ export const dictionaries = {
     security: securityTj,
     server: serverTj,
     branches: branchesTj,
+    leases: leasesTj,
+    portal: portalTj,
     appName: "RealEstate CRM",
     access: {
       pendingTitle: "Дастрасӣ дода нашудааст",
@@ -2521,6 +2541,10 @@ export const dictionaries = {
         testSend: "Фиристодан",
         testSending: "Фиристода истодааст…",
         testSuccess: "SMS-и санҷишӣ фиристода шуд",
+        autoOn: "SMS ба мизоҷон худашон мераванд: ёдоварӣ дар бораи пардохт ҳар рӯз соати 10:00 ва «ташаккур барои пардохт» пас аз ҳар пардохт.",
+        autoOff: "Фиристодани худкори SMS ба мизоҷон хомӯш аст.",
+        autoEnable: "Ҳамаашро худкор фаъол кунед",
+        autoEnabled: "SMS ба мизоҷон акнун худкор мераванд",
         testNoPhone: "Рақами телефонро нависед",
         start: "Оғоз кардани фиристодан",
         stop: "Манъ кардан",
@@ -2598,6 +2622,9 @@ export const dictionaries = {
         hint: "Ҳисоботи саҳарӣ ба роҳбар, натиҷаҳои рӯз бегоҳ ва ҳолати нусхаи эҳтиётии шабона. Танҳо админ ва директор гирифта метавонанд.",
         botTitle: "Бот",
         noToken: "Токени бот муқаррар нашудааст. Ботро дар @BotFather созед ва токенро гузоред: Танзимот → Пайвастҳо → Telegram-бот.",
+        selfSubscribe: "Ҳисоботро ба ман дар Telegram фиристед",
+        selfSubscribeHint: "Бот кушода мешавад — Start-ро пахш кунед. Ҳисоботи субҳ ва хулосаи рӯз худашон меоянд.",
+        selfSubscribed: "Шумо ҳисоботҳоро дар Telegram мегиред",
         bot: "Бот: @{name}",
         webhookOk: "Бот ба ин сайт пайваст аст",
         webhookOff: "Бот ҳанӯз ба ин сайт равона нашудааст",
@@ -2713,9 +2740,12 @@ export const dictionaries = {
         company: "Ширкат",
         companyHint: "Реквизитҳо ва лого",
         appearance: "Намуд",
-        appearanceHint: "Мавзӯъ ва нақш",
+        appearanceHint: "Мавзӯъ, нақш ва қисмҳои меню",
         sms: "SMS",
         smsHint: "Ёдоварӣ ба мизоҷон",
+        notify: "SMS ва Telegram",
+        notifyHint: "Ба мизоҷон ва роҳбар",
+        smsSection: "SMS ба мизоҷон",
         access: "Дастрасӣ",
         accessHint: "Кормандон, парол, рӯзнома",
         data: "Маълумот",
@@ -2792,6 +2822,9 @@ export const dictionaries = {
       actionSmsSkipped: "Фиристода нашуд",
       actionSmsFailed: "Хатои фиристодан",
       actionSmsBroadcast: "Фиристодан",
+      actionPortalLink: "Пайванд ба кабинет",
+      actionPortalRevoke: "Кабинет хомӯш шуд",
+      actionPortalSms: "Пайванд бо SMS",
       reasonNoPhone: "рақами телефон нест",
       reasonGatewayError: "шлюз рад кард",
       entityTypes: {

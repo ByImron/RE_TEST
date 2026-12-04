@@ -79,6 +79,19 @@ export async function runTick(supabase: ServiceClient): Promise<TickResult> {
     .maybeSingle();
   const s = (data ?? {}) as Settings;
 
+  // Open-ended leases we pay for (block 096): next months appear by
+  // themselves, once a day. A database without block 096 just answers an error.
+  await once(supabase, "leases_extend", now.today, async () => {
+    const { data, error } = await supabase.rpc("leases_extend");
+    return error ? { ok: false, summary: error.message } : { ok: true, summary: `аренда: ${data ?? 0}` };
+  });
+
+  // Client cabinet (block 097): spent SMS codes and ended sessions go away.
+  await once(supabase, "portal_cleanup", now.today, async () => {
+    const { error } = await supabase.rpc("portal_cleanup");
+    return error ? { ok: false, summary: error.message } : { ok: true, summary: "кабинет: очищено" };
+  });
+
   if (s.sms_enabled && dueNow(now.time, REMINDERS_AT, 12 * 60)) {
     const r = await once(supabase, "sms_reminders", now.today, async () => {
       const pay = await sendPaymentReminders(supabase);

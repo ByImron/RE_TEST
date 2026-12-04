@@ -5,6 +5,7 @@ import { createClient } from "@/lib/supabase/client";
 import { useLocale } from "@/lib/i18n/LocaleProvider";
 import { ArrowUpRightIcon, DocumentIcon, MailIcon, ShieldIcon } from "@/components/icons";
 import { Field, SettingsCard } from "@/components/settings/SettingsParts";
+import { ServerError } from "@/components/settings/ServiceKeyNotice";
 import { PasswordField } from "@/components/PasswordField";
 
 const FIELD_CLASS =
@@ -109,7 +110,12 @@ export function ServerSettings({ onMessage }: { onMessage: (text: string, ok: bo
       return;
     }
     apply(r.data);
-    onMessage(s.saved, true);
+    const auto = (r.data as { auto?: { scheduler: string | null; webhook: string | null } }).auto;
+    const extras = [
+      auto?.scheduler === "enabled" ? s.autoScheduler : null,
+      auto?.webhook === "connected" ? s.autoWebhook : null,
+    ].filter(Boolean);
+    onMessage([s.saved, ...extras].join(". "), true);
   };
 
   const enableJobs = async () => {
@@ -133,7 +139,7 @@ export function ServerSettings({ onMessage }: { onMessage: (text: string, ok: bo
     onMessage(ok ? s.testOk : s.testFail.replace("{error}", (r.data as { error?: string }).error ?? "—"), ok);
   };
 
-  if (loadError) return <p className="text-sm text-[var(--wash-amber-ink)]">{loadError}</p>;
+  if (loadError) return <ServerError message={loadError} />;
   if (!status) return <p className="text-sm text-[var(--ink-5)]">{t.common.loading}</p>;
 
   const sched = status.scheduler;

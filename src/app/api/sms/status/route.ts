@@ -30,7 +30,7 @@ export async function GET(request: Request) {
     return NextResponse.json(
       {
         error:
-          "На сервере не задана переменная SUPABASE_SERVICE_ROLE_KEY (Vercel → Project Settings → Environment Variables). Без неё рассылка не сможет прочитать график платежей.",
+          "На сервере не задана переменная SUPABASE_SERVICE_ROLE_KEY (Cloudflare: Workers & Pages → проект → Settings → Variables and Secrets; Vercel: Project Settings → Environment Variables). Без неё рассылка не сможет прочитать график платежей.",
       },
       { status: 500 }
     );

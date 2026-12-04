@@ -1,7 +1,7 @@
 "use client";
 
-import type { ReactNode } from "react";
-import { CheckIcon } from "@/components/icons";
+import { useState, type ReactNode } from "react";
+import { CheckIcon, ChevronDownIcon } from "@/components/icons";
 
 // Building blocks of the settings screen, kept in one place so every section
 // looks like the same product: a navigation list, a titled card, a labelled
@@ -196,6 +196,46 @@ export function SaveBar({
           {saveLabel}
         </button>
       </div>
+    </div>
+  );
+}
+
+// A section that opens on click: a header row like a card, the cards it holds
+// underneath (Settings -> SMS и Telegram). Closed by default unless asked.
+export function CollapsibleSection({
+  title,
+  hint,
+  icon,
+  defaultOpen = false,
+  children,
+}: {
+  title: string;
+  hint?: string;
+  icon?: ReactNode;
+  defaultOpen?: boolean;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <div className="flex flex-col gap-4">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="flex w-full items-center gap-3 rounded-2xl border border-[var(--border-c)] bg-[var(--surface-1)] px-5 py-4 text-left shadow-sm transition-colors hover:bg-[var(--surface-2)]"
+      >
+        {icon && (
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#18181b] text-[var(--accent-yellow)] dark:bg-[var(--accent-yellow)] dark:text-[#18181b] [&_svg]:h-[18px] [&_svg]:w-[18px]">
+            {icon}
+          </span>
+        )}
+        <span className="min-w-0 flex-1">
+          <span className="block text-[15px] font-semibold leading-tight text-[var(--ink-1)]">{title}</span>
+          {hint && <span className="mt-0.5 block text-xs leading-snug text-[var(--ink-4)]">{hint}</span>}
+        </span>
+        <ChevronDownIcon className={`h-5 w-5 shrink-0 text-[var(--ink-4)] transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+      {open && <div className="flex flex-col gap-5 border-l-2 border-[var(--border-c2)] pl-3 sm:pl-4">{children}</div>}
     </div>
   );
 }

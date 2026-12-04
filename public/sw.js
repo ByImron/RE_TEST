@@ -47,6 +47,9 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   // Only our own origin. Supabase and any other host go straight to network.
   if (url.origin !== self.location.origin) return;
+  // A client's cabinet (/c/<link>) is never stored: not on a staff phone that
+  // opened the link, not anywhere.
+  if (url.pathname.startsWith("/c/")) return;
 
   // Immutable build assets: cache-first (fast, and available offline).
   if (url.pathname.startsWith("/_next/static/") || ICONS.includes(url.pathname)) {

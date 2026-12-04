@@ -62,9 +62,14 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       )
       .maybeSingle();
     let next: Settings | null = null;
+    // Nobody signed in (the login page, a client's cabinet): since block 097
+    // the database refuses every crm table to an anonymous visitor outright
+    // (permission denied, 42501) instead of answering with no rows -- the
+    // same "you get the public branding only" case as below, not a failure.
+    const anonymous = error?.code === "42501";
     if (data) {
       next = { ...DEFAULT_SETTINGS, ...data } as Settings;
-    } else if (!error) {
+    } else if (!error || anonymous) {
       // No row and no error: row-level security shows this person no settings
       // (a buyer who only enters their own expenses is not given the settings
       // table). They still get the company's

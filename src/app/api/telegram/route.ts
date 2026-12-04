@@ -10,6 +10,7 @@ import { sendTelegram, telegramToken, telegramWebhookSecret, tg } from "@/lib/te
 import { BOT_TEXT } from "@/lib/telegram/report";
 import { sendReports } from "@/lib/telegram/send";
 import { loadServerConfig } from "@/lib/serverConfig";
+import { ensureAutomation, siteOrigin } from "@/lib/jobs/automation";
 
 export const dynamic = "force-dynamic";
 
@@ -32,8 +33,7 @@ type Body = {
 };
 
 function appOrigin(request: Request): string {
-  const own = process.env.APP_URL?.trim();
-  return (own || new URL(request.url).origin).replace(/\/+$/, "");
+  return siteOrigin(request);
 }
 
 export async function POST(request: Request) {
@@ -46,6 +46,9 @@ export async function POST(request: Request) {
   const hasToken = !!telegramToken();
 
   if (body.action === "status") {
+    // A saved token is enough: the bot gets pointed at this site and the
+    // background jobs switched on without a button.
+    if (hasToken) await ensureAutomation(supabase, appOrigin(request));
     const webhookUrl = `${appOrigin(request)}/api/telegram/webhook`;
     let bot: { username: string } | null = null;
     let botError: string | null = null;

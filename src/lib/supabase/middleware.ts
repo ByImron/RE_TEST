@@ -39,10 +39,14 @@ export async function updateSession(request: NextRequest) {
   // /reset-password must load without a session: the user arrives from the
   // e-mail link, and the recovery token is exchanged client-side AFTER the
   // page loads -- bouncing them to /login would eat the link.
+  // /c/<link> is a client's cabinet: clients have no account in the program
+  // at all -- the page proves who they are with the link plus an SMS code
+  // (/api/portal), never with a staff session.
   if (
     !user &&
     !request.nextUrl.pathname.startsWith("/login") &&
-    !request.nextUrl.pathname.startsWith("/reset-password")
+    !request.nextUrl.pathname.startsWith("/reset-password") &&
+    !request.nextUrl.pathname.startsWith("/c/")
   ) {
     const url = request.nextUrl.clone();
     url.pathname = "/login";

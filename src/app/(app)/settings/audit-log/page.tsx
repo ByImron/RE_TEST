@@ -166,6 +166,9 @@ const ACTION_STYLES: Record<string, string> = {
   sms_skipped: "bg-[var(--wash-amber)] text-[var(--wash-amber-ink)]",
   sms_failed: "bg-[var(--wash-rose)] text-[var(--wash-rose-ink)]",
   sms_broadcast: "bg-[var(--wash-sky)] text-[var(--wash-sky-ink)]",
+  portal_link: "bg-[var(--wash-emerald)] text-[var(--wash-emerald-ink)]",
+  portal_revoke: "bg-[var(--wash-amber)] text-[var(--wash-amber-ink)]",
+  portal_sms: "bg-[var(--wash-sky)] text-[var(--wash-sky-ink)]",
 };
 
 // Was a create/update/else ternary -- "else" silently meant "delete",
@@ -186,6 +189,12 @@ function actionLabel(action: string, t: Dictionary): string {
       return t.auditLog.actionSmsFailed;
     case "sms_broadcast":
       return t.auditLog.actionSmsBroadcast;
+    case "portal_link":
+      return t.auditLog.actionPortalLink;
+    case "portal_revoke":
+      return t.auditLog.actionPortalRevoke;
+    case "portal_sms":
+      return t.auditLog.actionPortalSms;
     default:
       return t.auditLog.actionDelete;
   }

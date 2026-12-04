@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { useLocale } from "@/lib/i18n/LocaleProvider";
+import { isServiceKeyError, ServiceKeyNotice } from "@/components/settings/ServiceKeyNotice";
 
 type Status = {
   enabled: boolean;
@@ -183,7 +184,8 @@ export function SmsScheduler({ onMessage }: { onMessage: (text: string, ok: bool
           still broken somehow) -- a one-line note, not a wall of red that
           used to replace the button above instead of sitting quietly under
           it. */}
-      {diagError && !status && (
+      {diagError && !status && isServiceKeyError(diagError) && <ServiceKeyNotice />}
+      {diagError && !status && !isServiceKeyError(diagError) && (
         <p className="text-xs text-[var(--ink-5)]">
           {t.settings.sms.diagUnavailable}: {diagError}
         </p>
